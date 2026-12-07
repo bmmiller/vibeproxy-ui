@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from starlette.concurrency import run_in_threadpool
 
-from . import alerts, certs, db, haproxy, live, remote, services
+from . import alerts, certs, db, haproxy, live, netinfo, remote, services
 
 logging.basicConfig(level=os.environ.get("VIBEPROXYUI_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -302,6 +302,16 @@ async def server_stats(server_id: int, refresh: bool = False, user=Depends(requi
     return {"ts": snap["ts"], "error": snap["error"], "rows": rows,
             "summary": haproxy.summarize(snap["rows"]) if snap["rows"] else None,
             "runtime_enabled": (s["stats_url"] or "").startswith("socket:")}
+
+
+@app.get("/api/servers/{server_id}/network")
+async def server_network(server_id: int, user=Depends(require_user)):
+    """IP addresses of the host HAProxy runs on, and the bind lines that listen on each."""
+    s = _get_server(server_id)
+    try:
+        return await run_in_threadpool(netinfo.summary, s)
+    except netinfo.NetError as e:
+        raise HTTPException(502, f"Couldn't read the host's addresses: {e}")
 
 
 @app.get("/api/servers/{server_id}/metrics")

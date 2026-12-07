@@ -13,6 +13,7 @@ other machines over SSH (systemd).
 | **Let's Encrypt / ACME** | Issues certificates with certbot (HTTP-01 through HAProxy, or Cloudflare DNS-01 for wildcards), installs them in HAProxy **live through the Runtime API (no reload)**, and renews automatically. Works with any ACME CA (Let's Encrypt, ZeroSSL/Google with EAB, step-ca, ...) |
 | **Config editor** | Edit `haproxy.cfg` → upload to a temp file → validate with `haproxy -c` → back up → install → reload. Restore from backups |
 | **Live backend editing** | Add, remove and re-weight servers, change their address, drain or put them in maintenance, all live through the HAProxy Runtime API with no reload. Each change is also written to `haproxy.cfg` (checked with `haproxy -c` first) |
+| **Network view** | Lists the VM's IP addresses and which HAProxy `bind` lines listen on each, and flags binds on IPs the VM doesn't have |
 | **State survives reloads** | Drain / maint / weight / address changes are saved to HAProxy's `server-state-file` before every reload, restart or stop |
 | **Alerts** | Slack, Telegram, any JSON webhook (ntfy, n8n, …), email |
 
@@ -44,21 +45,28 @@ The compose file starts:
 * `postgres`: PostgreSQL 17, which holds all VibeProxyUI data: servers, metrics, events, certificates, settings
   and users. It isn't published to the host.
 * `vibeproxyui`: the panel (port 8080).
-* `haproxy`: `haproxy:lts` on ports 80, 443 and 8404 (stats page). VibeProxyUI registers it automatically on first run.
+* `haproxy`: `haproxy:lts` on the **VM's own network** (`network_mode: host`), so it can listen on any IP the VM has.
+  The bundled config opens ports 80, 443 and 8404 (stats page) on all of them; see [Ports](#ports).
+  VibeProxyUI registers it automatically on first run.
 * `web1`, `web2`: demo backends. Delete them and edit `haproxy/haproxy.cfg` to use your real servers.
+
+The containers other than HAProxy share a private network, `vibeproxyui` (`172.30.0.0/24`, bridge `vibeproxyui0`
+on the VM). HAProxy reaches them, and VibeProxyUI reaches HAProxy's runtime API, through its gateway `172.30.0.1`.
 
 ### How the containers are wired
 
 ```
+  LAN clients ──▶ any VM IP :80 :443 ──────────────────────────────┐
+                                                                    ▼
             ./haproxy/  (haproxy.cfg + certs/)   ← bind-mounted into BOTH containers at /usr/local/etc/haproxy
                  │
- ┌───────────────┴──────────┐      docker.sock       ┌──────────────────────┐
- │ vibeproxyui              │ ─────────────────────▶ │ haproxy (official)   │
- │  • writes config / certs │  start/stop/restart,   │  :80 :443 :8404      │
- │  • docker exec haproxy -c│  reload = kill -s HUP  │  runtime API :9999   │
- │  • runtime API :9999 ◀───┼────────────────────────┤  (compose net only)  │
- │  • ACME challenge answers◀─── /.well-known/acme-challenge/ forwarded ────┤
- └──────────────────────────┘                        └──────────────────────┘
+ ┌───────────────┴──────────┐      docker.sock       ┌──────────────────────────┐
+ │ vibeproxyui 172.30.0.10  │ ─────────────────────▶ │ haproxy (official)       │
+ │  • writes config / certs │  start/stop/restart,   │  network_mode: host      │
+ │  • docker exec haproxy -c│  reload = kill -s HUP  │  binds the VM's IPs      │
+ │  • runtime API ──────────┼──── 172.30.0.1:9999 ──▶│  runtime API: bridge only│
+ │  • ACME challenge answers◀─── /.well-known/acme-challenge/ forwarded ────────┤
+ └──────────────────────────┘                        └──────────────────────────┘
 ```
 
 * Mount the **directory** `./haproxy`, not just the file. Config saves and certificate installs replace files with a rename.
@@ -66,7 +74,73 @@ The compose file starts:
   If the new config fails to load, the old worker keeps serving traffic.
 * **Security:** mounting `/var/run/docker.sock` gives VibeProxyUI root-level control of the Docker host.
   Don't expose port 8080 to the internet. Keep it behind a VPN or firewall, or put it behind HAProxy
-  with an IP allow-list. Never publish port 9999 (the runtime API).
+  with an IP allow-list, and set `VIBEPROXYUI_BIND` to a management IP. Never bind the runtime API (9999) to a LAN
+  IP or `0.0.0.0`.
+* HAProxy starts as root so it can bind ports 80 and 443, then its workers run as the `haproxy` user inside an empty
+  chroot (`user`, `group` and `chroot` in `haproxy.cfg`).
+
+## Ports
+
+HAProxy uses the VM's network, so its ports aren't in `docker-compose.yml`. They are the `bind` lines in
+`haproxy.cfg`, and they open directly on the VM. Open them in the VM's firewall as needed.
+
+| Port | On | Opened by | What |
+|---|---|---|---|
+| 80 | every VM IP (`bind *:80`) | HAProxy, `haproxy.cfg` | HTTP, and ACME HTTP-01 challenges (forwarded to VibeProxyUI) |
+| 443 | every VM IP (`bind *:443`) | HAProxy, `haproxy.cfg` | HTTPS, certificates from `certs/` picked by SNI |
+| 8404 | every VM IP (`bind *:8404`) | HAProxy, `haproxy.cfg` | HAProxy's own stats page, `/stats` (optional: delete the `frontend stats` section to close it) |
+| 8080 | `VIBEPROXYUI_BIND` (default every IP) | Docker, `docker-compose.yml` | VibeProxyUI web UI, `/metrics`. Change the port with `VIBEPROXYUI_PORT` |
+| 9999 | `172.30.0.1` only | HAProxy, `haproxy.cfg` | Runtime API, for VibeProxyUI. Not reachable from the LAN |
+| 5432 | not published | | PostgreSQL, only on the private compose network |
+
+If something else on the VM already uses 80 or 443 (a web server, another proxy), HAProxy won't start: stop it or
+change the `bind` lines.
+
+## Using several LAN IPs
+
+Each IP that clients connect to must be **on the VM**. Docker can't receive traffic for an address the VM doesn't have.
+
+1. **Add the IPs to the VM.** On a cloud VM, first assign them to its network interface as secondary IPs in the
+   provider's console. Then add them in the OS, for example with netplan (`/etc/netplan/50-vips.yaml`, then
+   `sudo netplan apply`):
+   ```yaml
+   network:
+     version: 2
+     ethernets:
+       eth0:
+         addresses: [192.168.1.50/24, 192.168.1.51/24, 192.168.1.52/24]
+   ```
+   or for a quick test: `sudo ip addr add 192.168.1.51/24 dev eth0` (gone after a reboot).
+2. **Check them in VibeProxyUI:** open the server, then the **Network** tab. It lists every IP the VM has and the
+   frontends listening on each.
+3. **Bind each site to its own IP** in the **Config** tab: give it a frontend whose `bind` lines name that IP:
+   ```
+   frontend site_a
+       bind 192.168.1.50:80
+       bind 192.168.1.50:443 ssl crt /usr/local/etc/haproxy/certs/ alpn h2,http/1.1
+       acl acme_challenge path_beg /.well-known/acme-challenge/
+       use_backend vibeproxyui_acme if acme_challenge
+       default_backend app_a
+
+   frontend site_b
+       bind 192.168.1.51:80
+       bind 192.168.1.51:443 ssl crt /usr/local/etc/haproxy/certs/ alpn h2,http/1.1
+       acl acme_challenge path_beg /.well-known/acme-challenge/
+       use_backend vibeproxyui_acme if acme_challenge
+       default_backend app_b
+   ```
+   A specific bind and a `*` bind can share a port: traffic to `192.168.1.50:443` goes to the frontend bound to
+   that IP, and every other IP falls through to the `bind *:443` frontend. So you can keep `frontend web` as the
+   catch-all and add specific frontends next to it. **Copy bind** on the Network tab copies a ready-made line for that IP.
+
+Notes:
+
+* **Floating IPs (keepalived / VRRP):** the backup node doesn't hold the VIP yet, so set
+  `net.ipv4.ip_nonlocal_bind=1` on the VM (in `/etc/sysctl.d/`) so HAProxy can bind it anyway. The Network tab
+  reports binds on IPs the VM doesn't have; on a backup node that's expected.
+* **Subnet clash:** if your LAN already uses `172.30.0.0/24`, change the subnet, the three fixed addresses in
+  `docker-compose.yml`, and the matching addresses in `haproxy.cfg` (`stats socket`, `vibeproxyui_acme`, demo servers).
+* Backend servers on your LAN need nothing special: HAProxy reaches them through the VM's own routing.
 
 ## Where data is stored
 
@@ -165,7 +239,8 @@ address on port 8080. The certificate is copied over SSH.
 |---|---|---|
 | `POSTGRES_PASSWORD` | **required** (in `.env`) | password for the bundled PostgreSQL |
 | `VIBEPROXYUI_ADMIN_PASSWORD` | random, printed once | initial `admin` password |
-| `VIBEPROXYUI_PORT` | `8080` | |
+| `VIBEPROXYUI_PORT` | `8080` | web UI port on the VM |
+| `VIBEPROXYUI_BIND` | `0.0.0.0` | VM IP the web UI listens on; set a management IP to keep it off your public-facing IPs |
 | `DATABASE_URL` | | `postgresql://user:pass@host:5432/db`. If unset, the libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` are used (the compose file sets these) |
 | `VIBEPROXYUI_DB_POOL` | `10` | max database connections |
 | `VIBEPROXYUI_DATA_DIR` | `/data` | ACME/certbot files |

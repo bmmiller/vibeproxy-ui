@@ -228,7 +228,7 @@ async function pageServer(parts, token) {
   let s;
   try { s = (await api("/api/servers")).find((x) => x.id == id); } catch (e) { return toast(e.message, "err"); }
   if (!s) { view.innerHTML = `<div class="empty">Server not found.</div>`; return; }
-  const tabs = { stats: "Live stats", metrics: "Metrics", config: "Config", events: "Events" };
+  const tabs = { stats: "Live stats", metrics: "Metrics", network: "Network", config: "Config", events: "Events" };
   view.innerHTML = `<div class="page-head"><div><h1>${esc(s.name)}</h1>
       <div class="muted mono">${esc(s.docker_container ? "docker container " + s.docker_container : s.host === "local" ? "local " + s.service_name : s.ssh_user + "@" + s.host)} · ${esc(s.config_path)}</div></div>
     <div class="row"><span id="svc-state" class="pill"><span class="dot"></span>checking…</span>
@@ -256,7 +256,7 @@ ${r.state}` : ""), r.ok ? "ok" : "err");
       setTimeout(checkSvc, 1500);
     });
   });
-  ({ stats: tabStats, metrics: tabMetrics, config: tabConfig, events: tabEvents })[tab](s, token);
+  ({ stats: tabStats, metrics: tabMetrics, network: tabNetwork, config: tabConfig, events: tabEvents })[tab](s, token);
 }
 
 async function tabStats(s, token) {
@@ -410,6 +410,42 @@ async function tabMetrics(s, token) {
   $("#proxy").onchange = (e) => { st.proxy = e.target.value; load(); };
   await load().catch((e) => toast(e.message, "err"));
   every(15000, load, token);
+}
+
+async function tabNetwork(s) {
+  const st = tabNetwork.state ||= { all: false };
+  $("#tab").innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:12px">
+      <label class="check"><input type="checkbox" id="all" ${st.all ? "checked" : ""}>Show Docker / internal interfaces</label>
+      <button class="btn small" id="reload">Refresh</button></div><div id="net"><div class="empty">Reading addresses…</div></div>`;
+  const draw = async () => {
+    let d;
+    try { d = await api(`/api/servers/${s.id}/network`); }
+    catch (e) { $("#net").innerHTML = `<div class="card empty lvl-critical">${esc(e.message)}</div>`; return; }
+    const rows = d.addresses.filter((a) => st.all || a.kind === "lan");
+    const hidden = d.addresses.length - rows.length;
+    const bindTxt = (a) => a.binds.length ? a.binds.map((b) =>
+      `<span class="badge ${b.wildcard ? "" : "UP"}" title="${esc(b.section)}${b.wildcard ? " (bind on all addresses)" : ""}">${esc(b.section.split(" ")[1])} :${esc(b.port)}${b.wildcard ? " *" : ""}</span>`).join(" ")
+      : `<span class="muted">not used</span>`;
+    $("#net").innerHTML = (d.warning ? `<div class="card lvl-warning" style="margin-bottom:12px">${esc(d.warning)}</div>` : "")
+      + (d.missing.length ? `<div class="card lvl-critical" style="margin-bottom:12px">These bind lines use an address this host doesn't have.
+          HAProxy won't start with them until the IP is added to the host:<br>${d.missing.map((b) =>
+            `<span class="mono">${esc(b.section)}: bind ${esc(b.addr)}:${esc(b.port)}</span>`).join("<br>")}</div>` : "")
+      + `<div class="card table-wrap"><table><thead><tr><th>Address</th><th>Interface</th><th>Type</th><th>HAProxy listening</th><th></th></tr></thead><tbody>
+      ${rows.map((a) => `<tr><td class="mono">${esc(a.ip)}<span class="muted">/${a.prefix}</span></td><td class="mono">${esc(a.iface || "–")}</td>
+        <td>${a.kind === "lan" ? `IPv${a.family}` : `<span class="muted">Docker</span>`}</td><td>${bindTxt(a)}</td>
+        <td><button class="btn small" data-bind="${esc(a.family === 6 ? `[${a.ip}]` : a.ip)}" title="Copy a bind line for this address">Copy bind</button></td></tr>`).join("")
+        || `<tr><td colspan="5" class="empty">No LAN addresses found.</td></tr>`}</tbody></table></div>
+      <p class="hint">${hidden ? `${hidden} Docker / internal address${hidden > 1 ? "es" : ""} hidden. ` : ""}Read from ${esc(s.docker_container ? `the ${s.docker_container} container (network: ${d.network_mode || "?"})` : s.host === "local" ? "this machine" : s.host)}.
+        <b>*</b> = a bind on all addresses (<span class="mono">bind *:443</span>); green = a bind on this address only.
+        To give a site its own IP, add the IP to the VM, then use <span class="mono">bind &lt;ip&gt;:443 …</span> in that site's frontend.</p>`;
+    $$("[data-bind]").forEach((b) => b.onclick = () => {
+      const line = `bind ${b.dataset.bind}:443 ssl crt /usr/local/etc/haproxy/certs/ alpn h2,http/1.1`;
+      (navigator.clipboard ? navigator.clipboard.writeText(line) : Promise.reject()).then(() => toast("Copied: " + line, "ok"), () => prompt("Copy this line:", line));
+    });
+  };
+  $("#all").onchange = (e) => { st.all = e.target.checked; draw(); };
+  $("#reload").onclick = draw;
+  draw();
 }
 
 async function tabConfig(s) {

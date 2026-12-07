@@ -6,6 +6,11 @@
 #
 # Persistent data: the postgres-data and vibeproxyui-data volumes, and the HAProxy config folder.
 # Swap them for your own volumes or host paths to store data elsewhere (see README → "Where data is stored").
+#
+# Networking: HAProxy uses the VM's own network (network_mode: host), so it can bind any IP the VM owns
+# (several LAN IPs, keepalived VIPs). Its ports are set by the `bind` lines in haproxy/haproxy.cfg, not here:
+# see README → "Ports". The other containers share the private `vibeproxyui` network (172.30.0.0/24);
+# HAProxy reaches them, and they reach HAProxy's runtime API, through that network's gateway 172.30.0.1.
 services:
   postgres:
     image: postgres:17
@@ -23,6 +28,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
+    networks: [vibeproxyui]
     # no ports: only VibeProxyUI talks to it, over the compose network
 
   vibeproxyui:
@@ -34,7 +40,12 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "${VIBEPROXYUI_PORT:-8080}:8080"    # web UI. Put it behind a VPN/firewall in production.
+      - "${VIBEPROXYUI_BIND:-0.0.0.0}:${VIBEPROXYUI_PORT:-8080}:8080"   # web UI. Keep it off the internet.
+    networks:
+      vibeproxyui:
+        ipv4_address: 172.30.0.10           # fixed: haproxy.cfg forwards ACME challenges here
+    extra_hosts:
+      - "haproxy:172.30.0.1"                # HAProxy runs on the host network; this is the host's side of the bridge
     environment:
       PGHOST: postgres
       PGPORT: "5432"
@@ -45,7 +56,7 @@ services:
       # First run only: register the haproxy container below automatically.
       VIBEPROXYUI_SEED_NAME: haproxy
       VIBEPROXYUI_SEED_DOCKER_CONTAINER: haproxy
-      VIBEPROXYUI_SEED_STATS_URL: "socket:haproxy:9999"   # runtime API over the private compose network
+      VIBEPROXYUI_SEED_STATS_URL: "socket:haproxy:9999"   # runtime API, bound to 172.30.0.1 only
       VIBEPROXYUI_SEED_CONFIG_PATH: /usr/local/etc/haproxy/haproxy.cfg
       VIBEPROXYUI_SEED_AUTOSTART: "1"
     volumes:
@@ -60,22 +71,33 @@ services:
     depends_on:
       vibeproxyui:
         condition: service_healthy          # VibeProxyUI creates the fallback cert in certs/ before HAProxy needs it
-    ports:
-      - "80:80"                             # HTTP + ACME HTTP-01 challenges
-      - "443:443"
-      - "8404:8404"                         # HAProxy's own stats page (optional)
+    network_mode: host                      # binds the VM's IPs directly; no `ports:` (see README → "Ports")
+    user: root                              # binds :80/:443; workers drop to the haproxy user (haproxy.cfg `user`)
     volumes:
       - ${HAPROXY_CONFIG_DIR:-./haproxy}:/usr/local/etc/haproxy   # mount the DIRECTORY, not just the file
-    sysctls:
-      - net.ipv4.ip_unprivileged_port_start=0   # lets the non-root haproxy user bind :80 and :443
 
   # --- demo backends: delete these and edit haproxy/haproxy.cfg for your real servers ---
   web1:
     image: traefik/whoami
     restart: unless-stopped
+    networks:
+      vibeproxyui:
+        ipv4_address: 172.30.0.21
   web2:
     image: traefik/whoami
     restart: unless-stopped
+    networks:
+      vibeproxyui:
+        ipv4_address: 172.30.0.22
+
+networks:
+  vibeproxyui:
+    driver_opts:
+      com.docker.network.bridge.name: vibeproxyui0   # stable interface name on the VM
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24             # change here AND in haproxy.cfg if it clashes with your LAN
+          gateway: 172.30.0.1
 
 volumes:
   postgres-data:
