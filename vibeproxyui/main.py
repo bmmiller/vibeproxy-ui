@@ -310,15 +310,27 @@ def server_metrics(server_id: int, range: int = 3600, proxy: str = "", user=Depe
     since = int(time.time()) - range
     interval = db.setting("metrics_interval", int)
     bucket = max(interval, range // 240)
+    # Client-side fields (sessions, rates, traffic, responses) come from FRONTEND rows; HAProxy only reports
+    # server-side fields (connection/response errors, response time, queue) on BACKEND rows.
     if proxy:
+        has_front = db.one("SELECT 1 AS x FROM metrics WHERE server_id=? AND proxy=? AND svname='FRONTEND' LIMIT 1",
+                           (server_id, proxy))
+        front_sv = "FRONTEND" if has_front else "BACKEND"
         where, args = "proxy=? AND svname IN ('FRONTEND','BACKEND')", [proxy]
     else:
-        where, args = "svname='FRONTEND'", []
+        front_sv = "FRONTEND"
+        where, args = "svname IN ('FRONTEND','BACKEND')", []
+    F = f"svname='{front_sv}'"
+    B = "svname='BACKEND'"
     rows = db.query(f"""
         WITH per_ts AS (
-            SELECT ts, SUM(scur) scur, SUM(req_rate) req_rate, SUM(rate) rate, SUM(bin) bin, SUM(bout) bout,
-                   SUM(hrsp_2xx) h2, SUM(hrsp_4xx) h4, SUM(hrsp_5xx) h5, SUM(econ) econ, SUM(eresp) eresp,
-                   AVG(rtime) rtime, SUM(qcur) qcur
+            SELECT ts,
+                   SUM(CASE WHEN {F} THEN scur END) scur, SUM(CASE WHEN {F} THEN req_rate END) req_rate,
+                   SUM(CASE WHEN {F} THEN rate END) rate, SUM(CASE WHEN {F} THEN bin END) bin,
+                   SUM(CASE WHEN {F} THEN bout END) bout, SUM(CASE WHEN {F} THEN hrsp_2xx END) h2,
+                   SUM(CASE WHEN {F} THEN hrsp_4xx END) h4, SUM(CASE WHEN {F} THEN hrsp_5xx END) h5,
+                   SUM(CASE WHEN {B} THEN econ END) econ, SUM(CASE WHEN {B} THEN eresp END) eresp,
+                   AVG(CASE WHEN {B} AND stot > 0 THEN rtime END) rtime, SUM(CASE WHEN {B} THEN qcur END) qcur
             FROM metrics WHERE server_id=? AND ts>=? AND {where} GROUP BY ts)
         SELECT (ts/{bucket})*{bucket} AS t, AVG(scur) scur, AVG(req_rate) req_rate, AVG(rate) rate,
                MAX(bin) bin, MAX(bout) bout, MAX(h2) h2, MAX(h4) h4, MAX(h5) h5,

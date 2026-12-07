@@ -304,10 +304,11 @@ async function tabStats(s, token) {
 const COLORS = ["#3b82f6", "#22c55e", "#f59e0b", "#ef4444", "#a78bfa", "#22d3ee"];
 
 function lineChart(t, series, fmt = fmtNum) {
-  const W = 600, H = 170, L = 46, R = 8, T = 8, B = 22;
+  const W = 600, H = 170, L = 64, R = 8, T = 8, B = 22;
   if (!t.length) return `<svg class="chart" viewBox="0 0 ${W} ${H}"><text x="${W / 2}" y="${H / 2}" text-anchor="middle">No data yet</text></svg>`;
   const t0 = t[0], t1 = t[t.length - 1] || t0 + 1;
-  const max = Math.max(1e-9, ...series.flatMap((s) => s.data)) * 1.1;
+  const peak = Math.max(0, ...series.flatMap((s) => s.data));
+  const max = (peak > 0 ? peak : 1) * 1.1;  // all-zero data: show a 0..1 axis, not "0, 0, 0"
   const x = (v) => L + ((v - t0) / Math.max(1, t1 - t0)) * (W - L - R);
   const y = (v) => T + (1 - v / max) * (H - T - B);
   let g = "";
@@ -496,7 +497,7 @@ function eventsTable(ev, showServer) {
   if (!ev.length) return `<div class="empty">No events yet.</div>`;
   return `<div class="table-wrap"><table><thead><tr><th>Time</th>${showServer ? "<th>Server</th>" : ""}<th>Source</th><th>Message</th></tr></thead><tbody>
     ${ev.map((e) => `<tr><td class="muted" title="${esc(fmtTime(e.ts))}" style="white-space:nowrap">${esc(ago(e.ts))}</td>
-      ${showServer ? `<td>${esc(e.server_name || "–")}</td>` : ""}<td><span class="pill">${esc(e.source)}</span></td>
+      ${showServer ? `<td style="white-space:nowrap">${esc(e.server_name || "–")}</td>` : ""}<td><span class="pill">${esc(e.source)}</span></td>
       <td class="lvl-${esc(e.level)}">${esc(e.message)}</td></tr>`).join("")}</tbody></table></div>`;
 }
 

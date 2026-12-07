@@ -15,6 +15,19 @@ other machines over SSH (systemd).
 | **Runtime actions** | Put servers in ready / drain / maint through the HAProxy runtime API |
 | **Alerts** | Slack, Telegram, any JSON webhook (ntfy, n8n, …), email |
 
+![Dashboard](docs/screenshots/dashboard.png)
+
+## Screenshots
+
+| | |
+|---|---|
+| **Live stats**: every frontend, backend and server, with drain / maint buttons<br>![Live stats](docs/screenshots/live-stats.png) | **Metrics**: sessions, request rate, traffic, response codes, errors, response time<br>![Metrics](docs/screenshots/metrics.png) |
+| **Config editor**: validate, save, reload, restore backups<br>![Config editor](docs/screenshots/config-editor.png) | **Certificates**: Let's Encrypt / ACME, issued, deployed and renewed automatically<br>![Certificates](docs/screenshots/certificates.png) |
+| **Events**: backend state changes, auto start, config and certificate history<br>![Events](docs/screenshots/events.png) | |
+
+The screenshots come from the bundled demo stack, with generated traffic and a simulated backend outage.
+The certificate was issued by [Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's test CA.
+
 ## Quick start (Docker)
 
 ```bash
