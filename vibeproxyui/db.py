@@ -182,7 +182,7 @@ def tx():
 
 
 def wait_until_ready(timeout=90):
-    """Postgres may still be starting (or the NFS mount still settling) when the app starts."""
+    """Postgres may still be starting when the app starts."""
     deadline = time.time() + timeout
     while True:
         try:

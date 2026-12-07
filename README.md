@@ -68,33 +68,19 @@ The compose file starts:
   Don't expose port 8080 to the internet. Keep it behind a VPN or firewall, or put it behind HAProxy
   with an IP allow-list. Never publish port 9999 (the runtime API).
 
-## Data on NFS
+## Where data is stored
 
-All persistent data lives in three places. `docker-compose.nfs.yml` moves all of them to an NFS export:
+All persistent data lives in three places. To keep it somewhere else (NFS, a SAN, a backup-friendly path),
+replace the mounts in `docker-compose.yml` with your own volumes or host folders.
 
-| Folder on the export | Mounted in | Holds |
+| Mount in `docker-compose.yml` | Used by | Holds |
 |---|---|---|
-| `postgres/` | `postgres` | the PostgreSQL database |
-| `vibeproxyui/` | `vibeproxyui` at `/data` | ACME account, certbot lineage, challenge files |
-| `haproxy/` | `vibeproxyui` **and** `haproxy` at `/usr/local/etc/haproxy` | `haproxy.cfg`, `certs/`, `server-state`, config backups |
+| `postgres-data` volume, at `/var/lib/postgresql/data` | `postgres` | the PostgreSQL database |
+| `vibeproxyui-data` volume, at `/data` | `vibeproxyui` | ACME account, certbot lineage, challenge files |
+| `${HAPROXY_CONFIG_DIR:-./haproxy}`, at `/usr/local/etc/haproxy` | `vibeproxyui` **and** `haproxy` | `haproxy.cfg`, `certs/`, `server-state`, config backups |
 
-1. On the NFS server, create the folders and copy in the starter config:
-   ```bash
-   mkdir -p /export/vibeproxyui/{postgres,vibeproxyui,haproxy}
-   cp haproxy/haproxy.cfg /export/vibeproxyui/haproxy/
-   chown 999:999 /export/vibeproxyui/postgres          # the postgres image runs as uid 999
-   ```
-2. Export it to the Docker host with `rw,sync,no_subtree_check,no_root_squash`. VibeProxyUI runs as root and has to
-   write config and certificate files. With `root_squash` those writes fail, unless you squash to a user that owns
-   `vibeproxyui/` and `haproxy/`.
-3. In `.env`, set `NFS_SERVER` and `NFS_EXPORT`, then start:
-   ```bash
-   docker compose -f docker-compose.yml -f docker-compose.nfs.yml up -d --build
-   ```
-
-Docker mounts the export itself with its `local` volume driver (NFSv4.1, `hard`), so the host needs no `/etc/fstab`
-entry, only NFS client support (`nfs-common` or `nfs-utils`). Keep the `hard` mount option. A `soft` mount can hand
-PostgreSQL an I/O error that corrupts the database. Run only **one** PostgreSQL container against `postgres/`.
+Both containers must mount the same HAProxy folder at the same path. VibeProxyUI runs as root and writes config and
+certificate files there.
 
 To use an external PostgreSQL instead of the bundled one, set `DATABASE_URL`
 (`postgresql://user:pass@host:5432/db`) or `PGHOST` / `PGUSER` / `PGPASSWORD` / `PGDATABASE` on `vibeproxyui`,

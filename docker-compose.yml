@@ -4,8 +4,8 @@
 #   docker compose up -d --build
 #   open http://localhost:8080
 #
-# To keep all data on NFS, add the NFS override:
-#   docker compose -f docker-compose.yml -f docker-compose.nfs.yml up -d --build
+# Persistent data: the postgres-data and vibeproxyui-data volumes, and the HAProxy config folder.
+# Swap them for your own volumes or host paths to store data elsewhere (see README → "Where data is stored").
 services:
   postgres:
     image: postgres:17
@@ -15,7 +15,7 @@ services:
       POSTGRES_DB: vibeproxyui
       POSTGRES_USER: vibeproxyui
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (see .env.example)}
-      PGDATA: /var/lib/postgresql/data/pgdata   # subfolder: works with NFS exports and lost+found
+      PGDATA: /var/lib/postgresql/data/pgdata   # subfolder, so a mount point with lost+found etc. still works
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
