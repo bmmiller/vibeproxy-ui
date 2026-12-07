@@ -10,9 +10,10 @@ other machines over SSH (systemd).
 | **Metrics** | Scrapes stats every 15 s into SQLite (kept 7 days by default) and draws charts. Also exposes `/metrics` for **Prometheus/Grafana** |
 | **Backend checker** | Watches each backend server's state (UP / DOWN / MAINT / DRAIN). Logs every change and alerts on it |
 | **Auto start** | Watchdog that starts HAProxy again if it stops, with retry limits and a cool-down |
-| **Let's Encrypt / ACME** | Issues certificates with certbot (HTTP-01 through HAProxy, or Cloudflare DNS-01 for wildcards), installs them in HAProxy, reloads, and renews automatically. Works with any ACME CA (Let's Encrypt, ZeroSSL/Google with EAB, step-ca, ...) |
+| **Let's Encrypt / ACME** | Issues certificates with certbot (HTTP-01 through HAProxy, or Cloudflare DNS-01 for wildcards), installs them in HAProxy **live through the Runtime API (no reload)**, and renews automatically. Works with any ACME CA (Let's Encrypt, ZeroSSL/Google with EAB, step-ca, ...) |
 | **Config editor** | Edit `haproxy.cfg` → upload to a temp file → validate with `haproxy -c` → back up → install → reload. Restore from backups |
-| **Runtime actions** | Put servers in ready / drain / maint through the HAProxy runtime API |
+| **Live backend editing** | Add, remove and re-weight servers, change their address, drain or put them in maintenance, all live through the HAProxy Runtime API with no reload. Each change is also written to `haproxy.cfg` (checked with `haproxy -c` first) |
+| **State survives reloads** | Drain / maint / weight / address changes are saved to HAProxy's `server-state-file` before every reload, restart or stop |
 | **Alerts** | Slack, Telegram, any JSON webhook (ntfy, n8n, …), email |
 
 ![Dashboard](docs/screenshots/dashboard.png)
@@ -65,6 +66,31 @@ The compose file starts:
   Don't expose port 8080 to the internet. Keep it behind a VPN or firewall, or put it behind HAProxy
   with an IP allow-list. Never publish port 9999 (the runtime API).
 
+## Live changes through the Runtime API
+
+VibeProxyUI changes as much as it can through the HAProxy Runtime API, so most changes need no reload:
+
+| Change | How |
+|---|---|
+| Drain / maint / ready | `set server … state …`, then server state saved |
+| Add a server | `add server`, `enable health`, `enable server`, then the `server` line is added to `haproxy.cfg` |
+| Weight / address | `set server … weight`, `set server … addr`, then the `server` line is updated in `haproxy.cfg` |
+| Remove a server | maint, `shutdown sessions`, `del server`, then the `server` line is removed from `haproxy.cfg` |
+| Certificate issue / renew | `new ssl cert`, `set ssl cert`, `commit ssl cert`, `add ssl crt-list` |
+| Anything else in the Config tab | validate, then reload (server state is saved first) |
+
+For a backend change, the updated `haproxy.cfg` is validated before anything is applied. If HAProxy refuses the
+runtime command, the file is left unchanged. Live editing needs a `socket:` stats source (a runtime API socket with
+`level admin`). To keep server state across reloads, `haproxy.cfg` needs these two lines, which the bundled config
+already has:
+
+```
+global
+    server-state-file /usr/local/etc/haproxy/server-state
+defaults
+    load-server-state-from-file global
+```
+
 ## Let's Encrypt / ACME
 
 1. Point your domain's DNS at the HAProxy host. Make sure ports 80 and 443 are reachable from the internet.
@@ -72,7 +98,8 @@ The compose file starts:
    Accept the CA's terms, then click **Issue**.
 3. VibeProxyUI runs certbot, which answers the HTTP-01 challenge. The bundled `haproxy.cfg` forwards
    `/.well-known/acme-challenge/` to VibeProxyUI. VibeProxyUI then writes `certs/<name>.pem` (full chain + key),
-   gives it to the container's `haproxy` user, validates the config, and reloads HAProxy.
+   gives it to the container's `haproxy` user, and loads it into HAProxy live through the Runtime API.
+   If that isn't possible (no runtime socket, or the cert folder isn't used by a `bind`), it validates and reloads instead.
 4. The **Cert renewal** service renews certificates when they have fewer than 30 days left. Failures send an alert
    and retry every 6 hours. Prometheus gets `vibeproxyui_certificate_expiry_timestamp_seconds`.
 

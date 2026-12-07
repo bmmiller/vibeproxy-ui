@@ -251,7 +251,8 @@ async function pageServer(parts, token) {
     if ((a === "stop" || a === "restart") && !confirm(`${a} HAProxy on ${s.name}?` + (a === "stop" && s.autostart_enabled ? "\n\nAuto start is on for this server and will start it again." : ""))) return;
     busy(b, async () => {
       const r = await api(`/api/servers/${id}/action/${a}`, { method: "POST" });
-      toast(r.ok ? `${a}: OK` : `${a} failed: ${(r.stderr || r.stdout).trim()}`, r.ok ? "ok" : "err");
+      toast((r.ok ? `${a}: OK` : `${a} failed: ${(r.stderr || r.stdout).trim()}`) + (r.state ? `
+${r.state}` : ""), r.ok ? "ok" : "err");
       setTimeout(checkSvc, 1500);
     });
   });
@@ -278,7 +279,9 @@ async function tabStats(s, token) {
       <th>Last change</th>${rt ? "<th></th>" : ""}</tr></thead><tbody>`;
     for (const [px, rows] of Object.entries(byProxy)) {
       rows.sort((a, b) => (a.svname === "FRONTEND" ? -1 : a.svname === "BACKEND" ? 1 : 0) - (b.svname === "FRONTEND" ? -1 : b.svname === "BACKEND" ? 1 : 0));
-      html += `<tr class="group"><td colspan="${rt ? 14 : 13}">${esc(px)}</td></tr>`;
+      const isBackend = rt && rows.some((r) => r.svname === "BACKEND");
+      html += `<tr class="group"><td colspan="${rt ? 13 : 13}">${esc(px)}</td>${rt ? `<td class="num">${isBackend
+        ? `<button class="btn small" data-addsrv="${esc(px)}">+ Add server</button>` : ""}</td>` : ""}</tr>`;
       for (const r of rows) {
         const w = statusWord(r.status), isSrv = !["FRONTEND", "BACKEND"].includes(r.svname);
         html += `<tr><td>${isSrv ? "&nbsp;&nbsp;" : ""}${esc(r.svname)}</td><td><span class="badge ${w}">${esc(r.status)}</span></td>
@@ -286,18 +289,65 @@ async function tabStats(s, token) {
           <td class="num">${fmtNum(r.stot)}</td><td class="num">${r.req_rate ?? ""}</td><td class="num">${fmtBytes(r.bin)}</td><td class="num">${fmtBytes(r.bout)}</td>
           <td class="num">${fmtNum(r.hrsp_5xx)}</td><td class="num">${fmtNum((r.econ || 0) + (r.eresp || 0))}</td>
           <td class="muted">${r.changed_at ? ago(r.changed_at) : ""}</td>
-          ${rt ? `<td class="num">${isSrv ? ["ready", "drain", "maint"].map((st) => `<button class="btn small" data-rt="${st}" data-px="${esc(r.proxy)}" data-sv="${esc(r.svname)}">${st}</button>`).join(" ") : ""}</td>` : ""}</tr>`;
+          ${rt ? `<td class="num" style="white-space:nowrap">${isSrv && isBackend ? ["ready", "drain", "maint"].map((st) => `<button class="btn small" data-rt="${st}" data-px="${esc(r.proxy)}" data-sv="${esc(r.svname)}">${st}</button>`).join(" ")
+            + ` <button class="btn small" data-editsrv="${esc(r.proxy)}|${esc(r.svname)}" title="Edit weight / address">edit</button>` : ""}</td>` : ""}</tr>`;
       }
     }
     $("#tbl").innerHTML = html + "</tbody></table>";
     $$("[data-rt]").forEach((b) => b.onclick = () => busy(b, async () => {
       const r = await api(`/api/servers/${s.id}/runtime`, { method: "POST", body: { proxy: b.dataset.px, svname: b.dataset.sv, state: b.dataset.rt } });
-      toast(r.ok ? `${b.dataset.px}/${b.dataset.sv} → ${b.dataset.rt}` : (r.stdout || r.stderr), r.ok ? "ok" : "err");
+      toast(r.ok ? `${b.dataset.px}/${b.dataset.sv} → ${b.dataset.rt}` + (r.state ? `
+${r.state}` : "") : (r.stdout || r.stderr),
+        !r.ok ? "err" : r.state && !r.state.startsWith("server state saved") ? "" : "ok");
       load(true);
     }));
+    $$("[data-addsrv]").forEach((b) => b.onclick = () => backendServerForm(s, b.dataset.addsrv, null, () => load(true)));
+    $$("[data-editsrv]").forEach((b) => b.onclick = () => {
+      const [px, sv] = b.dataset.editsrv.split("|");
+      backendServerForm(s, px, d.rows.find((r) => r.proxy === px && r.svname === sv), () => load(true));
+    });
   };
   await load(false).catch((e) => toast(e.message, "err"));
   every(10000, () => load(false), token);
+}
+
+function backendServerForm(s, backend, row, done) {
+  const isNew = !row;
+  const [host, port] = row && row.addr ? [row.addr.slice(0, row.addr.lastIndexOf(":")), row.addr.slice(row.addr.lastIndexOf(":") + 1)] : ["", ""];
+  openModal(`<h2>${isNew ? `Add server to ${esc(backend)}` : `Edit ${esc(backend)}/${esc(row.svname)}`}</h2>
+    <p class="muted" style="margin-top:0">Applied live through the HAProxy Runtime API (no reload) and written to haproxy.cfg,
+      after checking it with <span class="mono">haproxy -c</span>, so it survives restarts.</p>
+    <form id="bs-form" class="form-grid">
+      <label>Name<input name="name" value="${esc(row ? row.svname : "")}" ${isNew ? "" : "disabled"} placeholder="web3"></label>
+      <label>Weight (0–256)<input name="weight" type="number" min="0" max="256" value="${esc(row ? row.weight ?? "" : "1")}"></label>
+      <label>Address<input name="host" value="${esc(host)}" placeholder="10.0.0.7 or web3"><span class="hint">Hostnames are resolved where HAProxy runs</span></label>
+      <label>Port<input name="port" type="number" min="1" max="65535" value="${esc(port)}" placeholder="80"></label>
+      ${isNew ? `<label class="check full"><input type="checkbox" name="check" checked>Health check (<span class="mono">check</span>)</label>` : ""}
+    </form>
+    <div id="bs-steps"></div>
+    <div class="modal-actions">${isNew ? "" : `<button class="btn danger" id="bs-del" style="margin-right:auto">Remove server</button>`}
+      <button class="btn" id="bs-cancel">Close</button><button class="btn primary" id="bs-save">${isNew ? "Add live" : "Apply live"}</button></div>`);
+  const f = $("#bs-form");
+  const send = async (body) => {
+    const r = await api(`/api/servers/${s.id}/backend-server`, { method: "POST", body: { backend, ...body } });
+    $("#bs-steps").innerHTML = (r.steps || []).map((st) => `<div class="mono" style="margin-top:6px"><span class="${st.ok ? "" : "lvl-critical"}">${st.ok ? "✓" : "✗"}</span> ${esc(st.step)}: ${esc(st.detail)}</div>`).join("")
+      + (r.error ? `<div class="error" style="margin-top:8px">${esc(r.error)}</div>` : "");
+    if (r.ok) { toast("Applied live and saved to haproxy.cfg", "ok"); done(); }
+    return r.ok;
+  };
+  $("#bs-cancel").onclick = closeModal;
+  $("#bs-save").onclick = (e) => busy(e.target, async () => {
+    const body = { op: isNew ? "add" : "update", name: isNew ? f.name.value.trim() : row.svname, weight: f.weight.value };
+    if (isNew || f.host.value !== host || f.port.value !== port) { body.host = f.host.value.trim(); body.port = f.port.value; }
+    if (isNew) body.check = f.check.checked;
+    if (await send(body)) setTimeout(closeModal, 900);
+  });
+  if (!isNew) $("#bs-del").onclick = (e) => {
+    if (!confirm(`Remove ${backend}/${row.svname}?
+
+It is put in maintenance, its sessions are closed, then it is deleted live and removed from haproxy.cfg.`)) return;
+    busy(e.target, async () => { if (await send({ op: "delete", name: row.svname })) setTimeout(closeModal, 900); });
+  };
 }
 
 // --------------------------------------------------------------- charts ----

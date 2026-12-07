@@ -26,14 +26,15 @@ def _socket_path(server):
 
 
 def runtime_cmd(server, command):
-    """Send a command to the HAProxy runtime API socket (socket: stats URLs only)."""
+    """Send a command to the HAProxy runtime API socket (socket: stats URLs only).
+    The command may carry a multi-line payload (`cmd <<\n...`); it is ended with a blank line."""
     if not _is_socket(server):
         raise StatsError("Runtime commands need a 'socket:/path/to/admin.sock' stats source")
     path = _socket_path(server)
     if remote._is_local(server):
         return _direct(path, command)
     target = path if path.startswith("/") else "TCP:" + path
-    return remote.run(server, f"echo {shlex.quote(command)} | socat stdio {shlex.quote(target)}", timeout=15)
+    return remote.run(server, f"socat stdio {shlex.quote(target)}", timeout=15, stdin_data=command + "\n")
 
 
 def _direct(path, command, timeout=10):
@@ -70,7 +71,8 @@ def parse_csv(text):
         if not r.get("pxname"):
             continue
         row = {"proxy": r.get("pxname"), "svname": r.get("svname"), "status": (r.get("status") or "").strip(),
-               "check_status": r.get("check_status") or "", "type": r.get("type") or ""}
+               "check_status": r.get("check_status") or "", "type": r.get("type") or "",
+               "addr": r.get("addr") or ""}
         for f in INT_FIELDS:
             v = r.get(f)
             try:

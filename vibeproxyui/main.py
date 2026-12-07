@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from starlette.concurrency import run_in_threadpool
 
-from . import alerts, certs, db, haproxy, remote, services
+from . import alerts, certs, db, haproxy, live, remote, services
 
 logging.basicConfig(level=os.environ.get("VIBEPROXYUI_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -381,10 +381,41 @@ async def runtime_action(server_id: int, request: Request, user=Depends(require_
     except haproxy.StatsError as e:
         raise HTTPException(400, str(e))
     ok = res.ok and not res.out.strip()
+    state_msg = ""
+    if ok:
+        _, state_msg = await run_in_threadpool(live.save_server_state, s)
     db.log_event(server_id, "action", "info" if ok else "warning",
-                 f"{user} set {target} to {state}: {'ok' if ok else (res.out or res.err).strip()}")
+                 f"{user} set {target} to {state}: {'ok' if ok else (res.out or res.err).strip()}"
+                 + (f"; {state_msg}" if state_msg else ""))
     await run_in_threadpool(services.fetch, s)
-    return res.as_dict() | {"ok": ok}
+    return res.as_dict() | {"ok": ok, "state": state_msg}
+
+
+@app.post("/api/servers/{server_id}/backend-server")
+async def backend_server(server_id: int, request: Request, user=Depends(require_user)):
+    """Add / update / delete a backend server live (runtime API) and persist it to haproxy.cfg."""
+    s = _get_server(server_id)
+    b = await request.json()
+    op = b.get("op")
+    if op not in ("add", "update", "delete"):
+        raise HTTPException(400, "op must be add, update or delete")
+    weight = b.get("weight")
+    weight = None if weight in (None, "") else int(weight)
+    port = b.get("port")
+    port = None if port in (None, "") else int(port)
+    host = (b.get("host") or "").strip() or None
+    try:
+        steps = await run_in_threadpool(live.change_backend_server, s, op, b.get("backend", ""), b.get("name", ""),
+                                        host, port, weight, bool(b.get("check")))
+    except live.LiveError as e:
+        db.log_event(server_id, "action", "warning", f"{user} {op} server {b.get('backend')}/{b.get('name')} failed: {e}")
+        return {"ok": False, "error": str(e), "steps": getattr(e, "steps", [])}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    db.log_event(server_id, "action", "info", f"{user} {op}d server {b.get('backend')}/{b.get('name')} live"
+                 + (f" ({host}:{port})" if host else "") + (f" weight {weight}" if weight is not None else ""))
+    await run_in_threadpool(services.fetch, s)
+    return {"ok": True, "steps": steps}
 
 
 # --------------------------------------------------------------- actions ----
@@ -395,11 +426,12 @@ async def service_action(server_id: int, action: str, user=Depends(require_user)
         raise HTTPException(400, "Unknown action")
     s = _get_server(server_id)
     cmd = remote.service_cmd(s, action)
-    res = await run_in_threadpool(remote.run, s, cmd, 60)
+    res, state_msg = await run_in_threadpool(live.service_with_state, s, action)
     if action != "status":
         db.log_event(server_id, "action", "info" if res.ok else "warning",
-                     f"{user} ran {action} on {s['name']}: {'ok' if res.ok else (res.err or res.out).strip()[:300]}")
-    return res.as_dict() | {"command": cmd}
+                     f"{user} ran {action} on {s['name']}: {'ok' if res.ok else (res.err or res.out).strip()[:300]}"
+                     + (f"; {state_msg}" if state_msg else ""))
+    return res.as_dict() | {"command": cmd, "state": state_msg}
 
 
 # ---------------------------------------------------------------- config ----
@@ -449,7 +481,10 @@ async def save_config(server_id: int, request: Request, user=Depends(require_use
             return False, steps
         if mode in ("save_reload", "save_restart"):
             action = "reload" if mode == "save_reload" else "restart"
-            r = remote.run(s, remote.service_cmd(s, action), 60)
+            r, state_msg = live.service_with_state(s, action)
+            if state_msg:
+                steps.append({"step": "server state", "ok": state_msg.startswith("server state saved"),
+                              "stdout": state_msg, "stderr": ""})
             steps.append({"step": action, **r.as_dict()})
             return r.ok, steps
         return True, steps

@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from . import alerts, db, remote
+from . import alerts, db, live, remote
 
 log = logging.getLogger("vibeproxyui.certs")
 
@@ -162,6 +162,15 @@ def deploy(cert, reload=True):
     r = remote.run(server, f"mv {tmp_q} {target_q}")
     if not r.ok:
         return False, f"install failed: {r.err.strip()}"
+    live_msg = ""
+    if reload and live.has_runtime(server):
+        live_ok, live_msg = live.update_cert_live(server, target, bundle, cert_dir)
+        if live_ok:
+            info = cert_info(chain)
+            db.execute("UPDATE certificates SET deployed_fingerprint=?, deployed_at=?, expires_at=? WHERE id=?",
+                       (info["fingerprint"], time.time(), info["not_after"], cert["id"]))
+            return True, f"deployed to {server['name']}:{target}; {live_msg}"
+        log.info("live certificate update not possible (%s); falling back to reload", live_msg)
     if reload:
         v = remote.run(server, remote.service_cmd(server, "validate"), 30)
         if not v.ok:
@@ -172,9 +181,10 @@ def deploy(cert, reload=True):
     db.execute("UPDATE certificates SET deployed_fingerprint=?, deployed_at=?, expires_at=? WHERE id=?",
                (info["fingerprint"], time.time(), info["not_after"], cert["id"]))
     if reload:
-        r = remote.run(server, remote.service_cmd(server, "reload"), 60)
+        r, _ = live.service_with_state(server, "reload")
         if not r.ok:
             return False, f"certificate written to {target} but reload failed: {(r.err or r.out).strip()}"
+        return True, f"deployed to {server['name']}:{target}; reloaded HAProxy" + (f" (live update skipped: {live_msg})" if live_msg else "")
     return True, f"deployed to {server['name']}:{target}"
 
 
