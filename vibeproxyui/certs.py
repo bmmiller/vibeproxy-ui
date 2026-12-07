@@ -24,7 +24,7 @@ from . import alerts, db, live, remote
 
 log = logging.getLogger("vibeproxyui.certs")
 
-DATA_DIR = os.path.dirname(os.path.abspath(db.DB_PATH))
+DATA_DIR = os.path.abspath(db.DATA_DIR)
 LE_DIR = os.environ.get("VIBEPROXYUI_LE_DIR", os.path.join(DATA_DIR, "letsencrypt"))
 ACME_WEBROOT = os.environ.get("VIBEPROXYUI_ACME_WEBROOT", os.path.join(DATA_DIR, "acme-webroot"))
 CERTBOT = os.environ.get("VIBEPROXYUI_CERTBOT", "certbot")

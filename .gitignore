@@ -12,3 +12,4 @@ haproxy/.*.prev
 haproxy/*.vibeproxyui.tmp
 haproxy/server-state
 haproxy/server-state.tmp
+.env

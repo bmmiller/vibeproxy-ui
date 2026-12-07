@@ -98,8 +98,8 @@ def checker_tick():
                       (server["id"], *key_unreach))
         now_state = "DOWN" if rows is None else "UP"
         if prev is None or prev["status"] != now_state:
-            db.execute("INSERT OR REPLACE INTO backend_state VALUES (?,?,?,?,?)",
-                       (server["id"], *key_unreach, now_state, time.time()))
+            db.upsert_backend_state(
+                       *(server["id"], *key_unreach, now_state, time.time()))
             if prev is not None:
                 if now_state == "DOWN":
                     msg = f"{server['name']}: stats source unreachable ({err})"
@@ -122,8 +122,8 @@ def checker_tick():
             old = known.get(key)
             if old and old["status"] == st:
                 continue
-            db.execute("INSERT OR REPLACE INTO backend_state VALUES (?,?,?,?,?)",
-                       (server["id"], r["proxy"], r["svname"], st, time.time()))
+            db.upsert_backend_state(
+                       *(server["id"], r["proxy"], r["svname"], st, time.time()))
             if old is None:
                 continue  # first time we see it: remember, don't alert
             what = "Backend" if r["svname"] == "BACKEND" else "Server"

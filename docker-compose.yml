@@ -1,17 +1,47 @@
-# VibeProxyUI + official HAProxy image (https://hub.docker.com/_/haproxy)
+# VibeProxyUI + PostgreSQL + official HAProxy image (https://hub.docker.com/_/haproxy)
+#
+#   cp .env.example .env        # then set POSTGRES_PASSWORD (and optionally VIBEPROXYUI_ADMIN_PASSWORD)
 #   docker compose up -d --build
-#   docker compose logs vibeproxyui     # first run prints the admin password (or set VIBEPROXYUI_ADMIN_PASSWORD)
 #   open http://localhost:8080
+#
+# To keep all data on NFS, add the NFS override:
+#   docker compose -f docker-compose.yml -f docker-compose.nfs.yml up -d --build
 services:
+  postgres:
+    image: postgres:17
+    container_name: vibeproxyui-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: vibeproxyui
+      POSTGRES_USER: vibeproxyui
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (see .env.example)}
+      PGDATA: /var/lib/postgresql/data/pgdata   # subfolder: works with NFS exports and lost+found
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vibeproxyui -d vibeproxyui"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    # no ports: only VibeProxyUI talks to it, over the compose network
+
   vibeproxyui:
     build: .
     image: vibeproxyui:latest
     container_name: vibeproxyui
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
-      - "8080:8080"                         # web UI. Put it behind HAProxy/VPN or firewall it in production.
+      - "${VIBEPROXYUI_PORT:-8080}:8080"    # web UI. Put it behind a VPN/firewall in production.
     environment:
-      # VIBEPROXYUI_ADMIN_PASSWORD: change-me     # otherwise a random one is printed in the logs on first run
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: vibeproxyui
+      PGUSER: vibeproxyui
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      VIBEPROXYUI_ADMIN_PASSWORD: ${VIBEPROXYUI_ADMIN_PASSWORD:-}   # blank = random, printed in the log on first run
       # First run only: register the haproxy container below automatically.
       VIBEPROXYUI_SEED_NAME: haproxy
       VIBEPROXYUI_SEED_DOCKER_CONTAINER: haproxy
@@ -19,9 +49,9 @@ services:
       VIBEPROXYUI_SEED_CONFIG_PATH: /usr/local/etc/haproxy/haproxy.cfg
       VIBEPROXYUI_SEED_AUTOSTART: "1"
     volumes:
-      - ./haproxy:/usr/local/etc/haproxy    # same path as in the haproxy container (config + certs/)
+      - ${HAPROXY_CONFIG_DIR:-./haproxy}:/usr/local/etc/haproxy   # same path as in the haproxy container
       - /var/run/docker.sock:/var/run/docker.sock   # start/stop/reload/validate the haproxy container
-      - vibeproxyui-data:/data                # database, metrics, ACME account + certificates
+      - vibeproxyui-data:/data              # ACME account, certbot lineage, challenge files
 
   haproxy:
     image: haproxy:lts
@@ -35,7 +65,7 @@ services:
       - "443:443"
       - "8404:8404"                         # HAProxy's own stats page (optional)
     volumes:
-      - ./haproxy:/usr/local/etc/haproxy    # mount the DIRECTORY, not just the file, so config saves work
+      - ${HAPROXY_CONFIG_DIR:-./haproxy}:/usr/local/etc/haproxy   # mount the DIRECTORY, not just the file
     sysctls:
       - net.ipv4.ip_unprivileged_port_start=0   # lets the non-root haproxy user bind :80 and :443
 
@@ -48,4 +78,5 @@ services:
     restart: unless-stopped
 
 volumes:
+  postgres-data:
   vibeproxyui-data:

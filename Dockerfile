@@ -11,11 +11,13 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY vibeproxyui ./vibeproxyui
 
-ENV VIBEPROXYUI_DB=/data/vibeproxyui.db \
+# Database: PostgreSQL via DATABASE_URL or PGHOST/PGUSER/PGPASSWORD/PGDATABASE (see docker-compose.yml).
+# /data holds files only: the ACME account, certbot lineage and challenge files.
+ENV VIBEPROXYUI_DATA_DIR=/data \
     VIBEPROXYUI_DEFAULT_CERT_DIR=/usr/local/etc/haproxy/certs \
     VIBEPROXYUI_PORT=8080 \
     PYTHONUNBUFFERED=1
 VOLUME /data
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz')" || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --start-interval=2s CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz')" || exit 1
 CMD ["python", "-m", "vibeproxyui"]

@@ -6,3 +6,5 @@ itsdangerous>=2.1
 cryptography>=42
 certbot>=2.10
 certbot-dns-cloudflare>=2.10
+psycopg[binary]>=3.2
+psycopg-pool>=3.2

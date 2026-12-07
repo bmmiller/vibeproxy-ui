@@ -57,7 +57,8 @@ def _secret_key():
     if row:
         return row["value"]
     key = secrets.token_hex(32)
-    db.execute("INSERT INTO settings(key, value) VALUES ('_secret_key', ?)", (key,))
+    db.execute("INSERT INTO settings(key, value) VALUES ('_secret_key', ?) ON CONFLICT (key) DO NOTHING", (key,))
+    key = db.one("SELECT value FROM settings WHERE key='_secret_key'")["value"]  # another instance may have won
     return key
 
 
@@ -75,7 +76,7 @@ def _seed_server():
         "metrics_enabled": 1, "checker_enabled": 1,
         "autostart_enabled": 1 if env("AUTOSTART", "1") == "1" else 0, "created_at": time.time(),
     }
-    db.execute(f"INSERT INTO servers({', '.join(data)}) VALUES ({', '.join('?' * len(data))})", tuple(data.values()))
+    db.insert("servers", data)
     log.info("seeded server '%s' from environment", name)
 
 
@@ -83,7 +84,7 @@ def _ensure_admin():
     if db.one("SELECT username FROM users"):
         return
     pw = os.environ.get("VIBEPROXYUI_ADMIN_PASSWORD") or secrets.token_urlsafe(12)
-    db.execute("INSERT INTO users(username, pw_hash) VALUES (?, ?)", ("admin", hash_pw(pw)))
+    db.execute("INSERT INTO users(username, pw_hash) VALUES (?, ?) ON CONFLICT (username) DO NOTHING", ("admin", hash_pw(pw)))
     if not os.environ.get("VIBEPROXYUI_ADMIN_PASSWORD"):
         banner = "=" * 60
         log.warning("\n%s\n  First run: created user 'admin' with password: %s\n  Change it under Settings.\n%s",
@@ -223,7 +224,7 @@ async def create_server(request: Request, user=Depends(require_user)):
     data = _clean_server_body(await request.json())
     data["created_at"] = time.time()
     cols = ", ".join(data)
-    sid = db.execute(f"INSERT INTO servers({cols}) VALUES ({', '.join('?' * len(data))})", tuple(data.values()))
+    sid = db.insert("servers", data)
     db.log_event(sid, "system", "info", f"Server '{data['name']}' added by {user}")
     return _public_server(_get_server(sid))
 
@@ -325,16 +326,16 @@ def server_metrics(server_id: int, range: int = 3600, proxy: str = "", user=Depe
     rows = db.query(f"""
         WITH per_ts AS (
             SELECT ts,
-                   SUM(CASE WHEN {F} THEN scur END) scur, SUM(CASE WHEN {F} THEN req_rate END) req_rate,
-                   SUM(CASE WHEN {F} THEN rate END) rate, SUM(CASE WHEN {F} THEN bin END) bin,
-                   SUM(CASE WHEN {F} THEN bout END) bout, SUM(CASE WHEN {F} THEN hrsp_2xx END) h2,
-                   SUM(CASE WHEN {F} THEN hrsp_4xx END) h4, SUM(CASE WHEN {F} THEN hrsp_5xx END) h5,
-                   SUM(CASE WHEN {B} THEN econ END) econ, SUM(CASE WHEN {B} THEN eresp END) eresp,
-                   AVG(CASE WHEN {B} AND stot > 0 THEN rtime END) rtime, SUM(CASE WHEN {B} THEN qcur END) qcur
+                   SUM(CASE WHEN {F} THEN scur END)::float8 scur, SUM(CASE WHEN {F} THEN req_rate END)::float8 req_rate,
+                   SUM(CASE WHEN {F} THEN rate END)::float8 rate, SUM(CASE WHEN {F} THEN bin END)::float8 bin,
+                   SUM(CASE WHEN {F} THEN bout END)::float8 bout, SUM(CASE WHEN {F} THEN hrsp_2xx END)::float8 h2,
+                   SUM(CASE WHEN {F} THEN hrsp_4xx END)::float8 h4, SUM(CASE WHEN {F} THEN hrsp_5xx END)::float8 h5,
+                   SUM(CASE WHEN {B} THEN econ END)::float8 econ, SUM(CASE WHEN {B} THEN eresp END)::float8 eresp,
+                   AVG(CASE WHEN {B} AND stot > 0 THEN rtime END)::float8 rtime, SUM(CASE WHEN {B} THEN qcur END)::float8 qcur
             FROM metrics WHERE server_id=? AND ts>=? AND {where} GROUP BY ts)
-        SELECT (ts/{bucket})*{bucket} AS t, AVG(scur) scur, AVG(req_rate) req_rate, AVG(rate) rate,
-               MAX(bin) bin, MAX(bout) bout, MAX(h2) h2, MAX(h4) h4, MAX(h5) h5,
-               MAX(econ) econ, MAX(eresp) eresp, AVG(rtime) rtime, AVG(qcur) qcur
+        SELECT (ts/{bucket})*{bucket} AS t, AVG(scur)::float8 scur, AVG(req_rate)::float8 req_rate, AVG(rate)::float8 rate,
+               MAX(bin)::float8 bin, MAX(bout)::float8 bout, MAX(h2)::float8 h2, MAX(h4)::float8 h4, MAX(h5)::float8 h5,
+               MAX(econ)::float8 econ, MAX(eresp)::float8 eresp, AVG(rtime)::float8 rtime, AVG(qcur)::float8 qcur
         FROM per_ts GROUP BY t ORDER BY t""", (server_id, since, *args))
     out = {k: [] for k in ("t", "sessions", "req_rate", "conn_rate", "in_bps", "out_bps",
                            "rsp_2xx", "rsp_4xx", "rsp_5xx", "errors", "rtime", "queue")}
@@ -412,7 +413,7 @@ async def backend_server(server_id: int, request: Request, user=Depends(require_
         return {"ok": False, "error": str(e), "steps": getattr(e, "steps", [])}
     except ValueError as e:
         raise HTTPException(400, str(e))
-    db.log_event(server_id, "action", "info", f"{user} {op}d server {b.get('backend')}/{b.get('name')} live"
+    db.log_event(server_id, "action", "info", f"{user} {dict(add='added', update='updated', delete='removed')[op]} server {b.get('backend')}/{b.get('name')} live"
                  + (f" ({host}:{port})" if host else "") + (f" weight {weight}" if weight is not None else ""))
     await run_in_threadpool(services.fetch, s)
     return {"ok": True, "steps": steps}
@@ -591,7 +592,7 @@ async def create_cert(request: Request, user=Depends(require_user)):
     if db.one("SELECT id FROM certificates WHERE name=?", (data["name"],)):
         raise HTTPException(400, "A certificate with that name exists")
     data["created_at"] = time.time()
-    cid = db.execute(f"INSERT INTO certificates({', '.join(data)}) VALUES ({', '.join('?' * len(data))})", tuple(data.values()))
+    cid = db.insert("certificates", data)
     db.log_event(data["server_id"], "acme", "info", f"{user} added certificate '{data['name']}' ({data['domains']})")
     return _public_cert(db.one("SELECT * FROM certificates WHERE id=?", (cid,)))
 
@@ -674,7 +675,7 @@ async def put_settings(request: Request, user=Depends(require_user)):
                 continue
             if k in SECRET_SETTINGS and v in ("", None) and not body.get(f"clear_{k}"):
                 continue
-            c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (k, str(v)))
+            db.upsert_setting(c, k, v)
     return get_settings(user)
 
 

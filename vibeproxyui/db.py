@@ -1,17 +1,26 @@
-"""SQLite storage for VibeProxyUI."""
+"""PostgreSQL storage for VibeProxyUI.
+
+Configure with DATABASE_URL (postgresql://user:pass@host:5432/db) or the libpq PG* environment variables.
+SQL in the app uses `?` placeholders; they are translated to psycopg's `%s` here.
+"""
+import logging
 import os
-import sqlite3
-import threading
 import time
 from contextlib import contextmanager
 
-DB_PATH = os.environ.get("VIBEPROXYUI_DB", os.path.join(os.path.dirname(__file__), "..", "data", "vibeproxyui.db"))
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
-_lock = threading.RLock()
+log = logging.getLogger("vibeproxyui.db")
+
+# Either a URL, or (when empty) the standard libpq variables PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE.
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+# Files that aren't database rows (certbot account + certificates, ACME challenge files).
+DATA_DIR = os.environ.get("VIBEPROXYUI_DATA_DIR", os.path.join(os.path.dirname(__file__), "..", "data"))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS servers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id BIGSERIAL PRIMARY KEY,
     name TEXT NOT NULL,
     host TEXT NOT NULL DEFAULT 'local',          -- 'local' runs commands on this machine, otherwise SSH
     ssh_port INTEGER NOT NULL DEFAULT 22,
@@ -19,7 +28,7 @@ CREATE TABLE IF NOT EXISTS servers (
     ssh_key_path TEXT NOT NULL DEFAULT '',
     ssh_password TEXT NOT NULL DEFAULT '',
     use_sudo INTEGER NOT NULL DEFAULT 0,
-    stats_url TEXT NOT NULL DEFAULT '',          -- e.g. http://10.0.0.5:8404/stats
+    stats_url TEXT NOT NULL DEFAULT '',          -- e.g. http://10.0.0.5:8404/stats or socket:host:9999
     stats_user TEXT NOT NULL DEFAULT '',
     stats_password TEXT NOT NULL DEFAULT '',
     service_name TEXT NOT NULL DEFAULT 'haproxy',
@@ -34,49 +43,50 @@ CREATE TABLE IF NOT EXISTS servers (
     metrics_enabled INTEGER NOT NULL DEFAULT 1,
     checker_enabled INTEGER NOT NULL DEFAULT 1,
     autostart_enabled INTEGER NOT NULL DEFAULT 0,
-    created_at REAL NOT NULL
+    created_at DOUBLE PRECISION NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS metrics (
-    ts INTEGER NOT NULL,
-    server_id INTEGER NOT NULL,
+    ts BIGINT NOT NULL,
+    server_id BIGINT NOT NULL,
     proxy TEXT NOT NULL,
     svname TEXT NOT NULL,
     status TEXT,
-    scur INTEGER, smax INTEGER, stot INTEGER,
-    rate INTEGER, req_rate INTEGER,
-    bin INTEGER, bout INTEGER,
-    hrsp_2xx INTEGER, hrsp_4xx INTEGER, hrsp_5xx INTEGER,
-    econ INTEGER, eresp INTEGER,
-    rtime INTEGER, qcur INTEGER
+    scur BIGINT, smax BIGINT, stot BIGINT,
+    rate BIGINT, req_rate BIGINT,
+    bin BIGINT, bout BIGINT,
+    hrsp_2xx BIGINT, hrsp_4xx BIGINT, hrsp_5xx BIGINT,
+    econ BIGINT, eresp BIGINT,
+    rtime BIGINT, qcur BIGINT
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_srv_ts ON metrics(server_id, ts);
+CREATE INDEX IF NOT EXISTS idx_metrics_ts ON metrics(ts);
 
 CREATE TABLE IF NOT EXISTS backend_state (
-    server_id INTEGER NOT NULL,
+    server_id BIGINT NOT NULL,
     proxy TEXT NOT NULL,
     svname TEXT NOT NULL,
     status TEXT NOT NULL,
-    changed_at REAL NOT NULL,
+    changed_at DOUBLE PRECISION NOT NULL,
     PRIMARY KEY (server_id, proxy, svname)
 );
 
 CREATE TABLE IF NOT EXISTS events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts REAL NOT NULL,
-    server_id INTEGER,
-    source TEXT NOT NULL,        -- checker | autostart | action | config | system
+    id BIGSERIAL PRIMARY KEY,
+    ts DOUBLE PRECISION NOT NULL,
+    server_id BIGINT,
+    source TEXT NOT NULL,        -- checker | autostart | action | config | acme | system
     level TEXT NOT NULL,         -- info | warning | critical
     message TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 
 CREATE TABLE IF NOT EXISTS certificates (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id BIGSERIAL PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,              -- certbot cert-name, also <name>.pem in the HAProxy cert dir
     domains TEXT NOT NULL,                  -- comma separated
     email TEXT NOT NULL DEFAULT '',
-    server_id INTEGER NOT NULL,             -- HAProxy instance to deploy to
+    server_id BIGINT NOT NULL,              -- HAProxy instance to deploy to
     cert_dir TEXT NOT NULL DEFAULT '',      -- blank = <config dir>/certs
     challenge TEXT NOT NULL DEFAULT 'http', -- http | dns-cloudflare
     dns_token TEXT NOT NULL DEFAULT '',
@@ -87,12 +97,12 @@ CREATE TABLE IF NOT EXISTS certificates (
     auto_renew INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'new',     -- new | running | valid | error
     issuer TEXT NOT NULL DEFAULT '',
-    expires_at REAL,
-    last_attempt REAL,
+    expires_at DOUBLE PRECISION,
+    last_attempt DOUBLE PRECISION,
     last_error TEXT NOT NULL DEFAULT '',
     deployed_fingerprint TEXT NOT NULL DEFAULT '',
-    deployed_at REAL,
-    created_at REAL NOT NULL
+    deployed_at DOUBLE PRECISION,
+    created_at DOUBLE PRECISION NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -134,46 +144,70 @@ DEFAULT_SETTINGS = {
 }
 
 
-def _connect():
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    return conn
+def _sql(sql):
+    return sql.replace("?", "%s")
 
 
-_conn = None
+_pool = None
 
 
-def conn():
-    global _conn
-    if _conn is None:
-        _conn = _connect()
-    return _conn
+def pool():
+    global _pool
+    if _pool is None:
+        _pool = ConnectionPool(DATABASE_URL, min_size=1, max_size=int(os.environ.get("VIBEPROXYUI_DB_POOL", "10")),
+                               kwargs={"row_factory": dict_row}, open=True, timeout=30)
+    return _pool
+
+
+class _Tx:
+    """Connection wrapper used inside `with tx() as c:` that accepts `?` placeholders."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, sql, args=()):
+        return self.conn.execute(_sql(sql), args)
+
+    def executemany(self, sql, rows):
+        with self.conn.cursor() as cur:
+            cur.executemany(_sql(sql), rows)
 
 
 @contextmanager
 def tx():
-    with _lock:
-        c = conn()
+    """One transaction: commits on success, rolls back on error."""
+    with pool().connection() as conn:
+        with conn.transaction():
+            yield _Tx(conn)
+
+
+def wait_until_ready(timeout=90):
+    """Postgres may still be starting (or the NFS mount still settling) when the app starts."""
+    deadline = time.time() + timeout
+    while True:
         try:
-            yield c
-            c.commit()
-        except Exception:
-            c.rollback()
-            raise
+            with pool().connection(timeout=5) as conn:
+                conn.execute("SELECT 1")
+            return
+        except Exception as e:
+            if time.time() > deadline:
+                raise
+            log.info("waiting for database: %s", e)
+            time.sleep(2)
 
 
 def init():
+    wait_until_ready()
     with tx() as c:
-        c.executescript(SCHEMA)
+        c.execute("SELECT pg_advisory_xact_lock(724001)")  # only one instance migrates at a time
+        c.conn.execute(SCHEMA)
         for k, v in DEFAULT_SETTINGS.items():
-            c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
+            c.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", (k, v))
 
 
 def query(sql, args=()):
-    with _lock:
-        return [dict(r) for r in conn().execute(sql, args).fetchall()]
+    with pool().connection() as conn:
+        return [dict(r) for r in conn.execute(_sql(sql), args).fetchall()]
 
 
 def one(sql, args=()):
@@ -183,8 +217,26 @@ def one(sql, args=()):
 
 def execute(sql, args=()):
     with tx() as c:
-        cur = c.execute(sql, args)
-        return cur.lastrowid
+        c.execute(sql, args)
+
+
+def insert(table, data):
+    """INSERT a dict into table and return the new id."""
+    cols = ", ".join(data)
+    marks = ", ".join("?" * len(data))
+    with tx() as c:
+        return c.execute(f"INSERT INTO {table}({cols}) VALUES ({marks}) RETURNING id", tuple(data.values())).fetchone()["id"]
+
+
+def upsert_setting(c, key, value):
+    c.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+              (key, str(value)))
+
+
+def upsert_backend_state(server_id, proxy, svname, status, changed_at):
+    execute("INSERT INTO backend_state(server_id, proxy, svname, status, changed_at) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (server_id, proxy, svname) DO UPDATE SET status = EXCLUDED.status, changed_at = EXCLUDED.changed_at",
+            (server_id, proxy, svname, status, changed_at))
 
 
 def get_settings():
@@ -201,7 +253,5 @@ def setting(key, cast=str):
 
 
 def log_event(server_id, source, level, message):
-    execute(
-        "INSERT INTO events(ts, server_id, source, level, message) VALUES (?, ?, ?, ?, ?)",
-        (time.time(), server_id, source, level, message),
-    )
+    execute("INSERT INTO events(ts, server_id, source, level, message) VALUES (?, ?, ?, ?, ?)",
+            (time.time(), server_id, source, level, message))

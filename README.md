@@ -7,7 +7,7 @@ other machines over SSH (systemd).
 | Feature | What it does |
 |---|---|
 | **Dashboard and live stats** | Every frontend, backend and server, with status, sessions, rates, traffic, 5xx and errors |
-| **Metrics** | Scrapes stats every 15 s into SQLite (kept 7 days by default) and draws charts. Also exposes `/metrics` for **Prometheus/Grafana** |
+| **Metrics** | Scrapes stats every 15 s into PostgreSQL (kept 7 days by default) and draws charts. Also exposes `/metrics` for **Prometheus/Grafana** |
 | **Backend checker** | Watches each backend server's state (UP / DOWN / MAINT / DRAIN). Logs every change and alerts on it |
 | **Auto start** | Watchdog that starts HAProxy again if it stops, with retry limits and a cool-down |
 | **Let's Encrypt / ACME** | Issues certificates with certbot (HTTP-01 through HAProxy, or Cloudflare DNS-01 for wildcards), installs them in HAProxy **live through the Runtime API (no reload)**, and renews automatically. Works with any ACME CA (Let's Encrypt, ZeroSSL/Google with EAB, step-ca, ...) |
@@ -32,15 +32,17 @@ The certificate was issued by [Pebble](https://github.com/letsencrypt/pebble), L
 ## Quick start (Docker)
 
 ```bash
+cp .env.example .env        # set POSTGRES_PASSWORD (required) and VIBEPROXYUI_ADMIN_PASSWORD (optional)
 docker compose up -d --build
-docker compose logs vibeproxyui | grep password     # first-run admin password
+docker compose logs vibeproxyui | grep password     # only if you left VIBEPROXYUI_ADMIN_PASSWORD blank
 ```
 
-Open **http://localhost:8080** and sign in as `admin`. To choose the password up front, set `VIBEPROXYUI_ADMIN_PASSWORD`
-in `docker-compose.yml` before the first start.
+Open **http://localhost:8080** and sign in as `admin`.
 
 The compose file starts:
 
+* `postgres`: PostgreSQL 17, which holds all VibeProxyUI data: servers, metrics, events, certificates, settings
+  and users. It isn't published to the host.
 * `vibeproxyui`: the panel (port 8080).
 * `haproxy`: `haproxy:lts` on ports 80, 443 and 8404 (stats page). VibeProxyUI registers it automatically on first run.
 * `web1`, `web2`: demo backends. Delete them and edit `haproxy/haproxy.cfg` to use your real servers.
@@ -65,6 +67,38 @@ The compose file starts:
 * **Security:** mounting `/var/run/docker.sock` gives VibeProxyUI root-level control of the Docker host.
   Don't expose port 8080 to the internet. Keep it behind a VPN or firewall, or put it behind HAProxy
   with an IP allow-list. Never publish port 9999 (the runtime API).
+
+## Data on NFS
+
+All persistent data lives in three places. `docker-compose.nfs.yml` moves all of them to an NFS export:
+
+| Folder on the export | Mounted in | Holds |
+|---|---|---|
+| `postgres/` | `postgres` | the PostgreSQL database |
+| `vibeproxyui/` | `vibeproxyui` at `/data` | ACME account, certbot lineage, challenge files |
+| `haproxy/` | `vibeproxyui` **and** `haproxy` at `/usr/local/etc/haproxy` | `haproxy.cfg`, `certs/`, `server-state`, config backups |
+
+1. On the NFS server, create the folders and copy in the starter config:
+   ```bash
+   mkdir -p /export/vibeproxyui/{postgres,vibeproxyui,haproxy}
+   cp haproxy/haproxy.cfg /export/vibeproxyui/haproxy/
+   chown 999:999 /export/vibeproxyui/postgres          # the postgres image runs as uid 999
+   ```
+2. Export it to the Docker host with `rw,sync,no_subtree_check,no_root_squash`. VibeProxyUI runs as root and has to
+   write config and certificate files. With `root_squash` those writes fail, unless you squash to a user that owns
+   `vibeproxyui/` and `haproxy/`.
+3. In `.env`, set `NFS_SERVER` and `NFS_EXPORT`, then start:
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.nfs.yml up -d --build
+   ```
+
+Docker mounts the export itself with its `local` volume driver (NFSv4.1, `hard`), so the host needs no `/etc/fstab`
+entry, only NFS client support (`nfs-common` or `nfs-utils`). Keep the `hard` mount option. A `soft` mount can hand
+PostgreSQL an I/O error that corrupts the database. Run only **one** PostgreSQL container against `postgres/`.
+
+To use an external PostgreSQL instead of the bundled one, set `DATABASE_URL`
+(`postgresql://user:pass@host:5432/db`) or `PGHOST` / `PGUSER` / `PGPASSWORD` / `PGDATABASE` on `vibeproxyui`,
+and remove the `postgres` service.
 
 ## Live changes through the Runtime API
 
@@ -110,7 +144,8 @@ Once your certificate works, uncomment the HTTPS redirect line in `haproxy.cfg`.
 * **Wildcards** (`*.example.com`) need **DNS-01 via Cloudflare**. Use an API token with *Zone → DNS → Edit*.
 * **Other CAs**: choose `zerossl`, `google` or `buypass`, or enter a custom ACME directory URL (step-ca, an internal CA).
   Fill in the EAB key ID and HMAC key if the CA requires them.
-* Account data and certbot's lineage live in the `vibeproxyui-data` volume (`/data/letsencrypt`).
+* Certificate records live in PostgreSQL. The ACME account and certbot's lineage are files in the `vibeproxyui-data`
+  volume (`/data/letsencrypt`).
 
 ## Prometheus / Grafana
 
@@ -142,9 +177,12 @@ address on port 8080. The certificate is copied over SSH.
 
 | Env var | Default | |
 |---|---|---|
+| `POSTGRES_PASSWORD` | **required** (in `.env`) | password for the bundled PostgreSQL |
 | `VIBEPROXYUI_ADMIN_PASSWORD` | random, printed once | initial `admin` password |
 | `VIBEPROXYUI_PORT` | `8080` | |
-| `VIBEPROXYUI_DB` | `/data/vibeproxyui.db` | |
+| `DATABASE_URL` | | `postgresql://user:pass@host:5432/db`. If unset, the libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` are used (the compose file sets these) |
+| `VIBEPROXYUI_DB_POOL` | `10` | max database connections |
+| `VIBEPROXYUI_DATA_DIR` | `/data` | ACME/certbot files |
 | `VIBEPROXYUI_SECRET` | generated | session signing key |
 | `VIBEPROXYUI_DEFAULT_CERT_DIR` | `/usr/local/etc/haproxy/certs` | where the fallback cert is created |
 | `VIBEPROXYUI_AUTOSTART_GRACE` | `60` | seconds after start before the watchdog acts |
@@ -156,7 +194,7 @@ Intervals, retention, alert channels and service on/off switches are under **Set
 
 ```bash
 pip install -r requirements.txt
-VIBEPROXYUI_DB=./data/vibeproxyui.db python -m vibeproxyui
+DATABASE_URL=postgresql://vibeproxyui:secret@localhost:5432/vibeproxyui python -m vibeproxyui
 ```
 
 ## License
