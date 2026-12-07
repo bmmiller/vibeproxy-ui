@@ -110,6 +110,20 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS config_changes (
+    id BIGSERIAL PRIMARY KEY,
+    server_id BIGINT NOT NULL,
+    ts DOUBLE PRECISION NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL,                   -- editor | backend server | server state | certificate
+    summary TEXT NOT NULL,
+    ok INTEGER NOT NULL DEFAULT 1,
+    diff TEXT NOT NULL DEFAULT '',          -- unified diff of haproxy.cfg; '' = file not changed
+    commands TEXT NOT NULL DEFAULT '[]',    -- JSON list of runtime / shell commands, in order
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_config_changes_srv ON config_changes(server_id, id);
+
 CREATE TABLE IF NOT EXISTS users (
     username TEXT PRIMARY KEY,
     pw_hash TEXT NOT NULL

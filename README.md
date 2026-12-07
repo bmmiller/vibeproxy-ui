@@ -11,7 +11,8 @@ other machines over SSH (systemd).
 | **Backend checker** | Watches each backend server's state (UP / DOWN / MAINT / DRAIN). Logs every change and alerts on it |
 | **Auto start** | Watchdog that starts HAProxy again if it stops, with retry limits and a cool-down |
 | **Let's Encrypt / ACME** | Issues certificates with certbot (HTTP-01 through HAProxy, or Cloudflare DNS-01 for wildcards), installs them in HAProxy **live through the Runtime API (no reload)**, and renews automatically. Works with any ACME CA (Let's Encrypt, ZeroSSL/Google with EAB, step-ca, ...) |
-| **Config editor** | Edit `haproxy.cfg` → upload to a temp file → validate with `haproxy -c` → back up → install → reload. Restore from backups |
+| **Config editor** | View the current `haproxy.cfg` (read-only, highlighted), or edit it: review the diff → upload to a temp file → validate with `haproxy -c` → back up → install → reload. Restore from backups |
+| **Change log** | Every change made from the UI (config saves, server add/edit/remove, drain/maint, certificate installs) records the Runtime API and shell commands it sent and its diff of `haproxy.cfg`. Shown after each change and under **Config → Recent changes** |
 | **Live backend editing** | Add, remove and re-weight servers, change their address, drain or put them in maintenance, all live through the HAProxy Runtime API with no reload. Each change is also written to `haproxy.cfg` (checked with `haproxy -c` first) |
 | **Network view** | Lists the VM's IP addresses and which HAProxy `bind` lines listen on each, and flags binds on IPs the VM doesn't have |
 | **State survives reloads** | Drain / maint / weight / address changes are saved to HAProxy's `server-state-file` before every reload, restart or stop |
@@ -194,6 +195,9 @@ VibeProxyUI changes as much as it can through the HAProxy Runtime API, so most c
 | Remove a server | maint, `shutdown sessions`, `del server`, then the `server` line is removed from `haproxy.cfg` |
 | Certificate issue / renew | `new ssl cert`, `set ssl cert`, `commit ssl cert`, `add ssl crt-list` |
 | Anything else in the Config tab | validate, then reload (server state is saved first) |
+
+Each change is listed under **Config → Recent changes** with the commands it sent and its diff of `haproxy.cfg`
+(certificate contents are never stored). The last 500 changes per server are kept.
 
 For a backend change, the updated `haproxy.cfg` is validated before anything is applied. If HAProxy refuses the
 runtime command, the file is left unchanged. Live editing needs a `socket:` stats source (a runtime API socket with

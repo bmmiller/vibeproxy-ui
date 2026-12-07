@@ -10,7 +10,9 @@ import ipaddress
 import posixpath
 import re
 import shlex
+import threading
 import time
+from contextlib import contextmanager
 
 from . import haproxy, remote
 
@@ -28,13 +30,38 @@ def has_runtime(server):
     return (server.get("stats_url") or "").startswith("socket:")
 
 
+_track = threading.local()
+
+
+@contextmanager
+def tracking():
+    """Collect every runtime command sent in this thread, for the change log. Payloads are never kept."""
+    _track.cmds = []
+    try:
+        yield _track.cmds
+    finally:
+        _track.cmds = None
+
+
+def note_cmd(command, ok, out):
+    cmds = getattr(_track, "cmds", None)
+    if cmds is None:
+        return
+    first, _, payload = command.partition("\n")
+    cmds.append({"kind": "runtime", "cmd": first.strip() + (" <payload not shown>" if payload.strip() else ""),
+                 "ok": ok, "out": "" if first.startswith("show ") else (out or "").strip()[:300],
+                 "read_only": first.startswith("show ")})
+
+
 def rt(server, command, expect=None):
     """Run a runtime command. Success = empty output, or output matching `expect` (regex)."""
     res = haproxy.runtime_cmd(server, command)
     out = (res.out or "").strip()
     if not res.ok:
+        note_cmd(command, False, res.err)
         return False, res.err.strip() or f"exit {res.code}"
     ok = bool(re.search(expect, out, re.I)) if expect else out == ""
+    note_cmd(command, ok, out)
     return ok, out
 
 
@@ -67,6 +94,7 @@ def save_server_state(server, cfg_text=None):
                        "`load-server-state-from-file global` to defaults in haproxy.cfg")
     res = haproxy.runtime_cmd(server, "show servers state")
     out = res.out or ""
+    note_cmd("show servers state", res.ok, "")
     if not res.ok or not out.lstrip().startswith("1"):
         return False, f"server state not saved: {(res.err or out).strip()[:200]}"
     tmp = path + ".tmp"
@@ -242,7 +270,9 @@ def _install(server, tmp):
 
 
 def change_backend_server(server, op, backend, name, host=None, port=None, weight=None, check=False):
-    """Apply an add / update / delete live and persist it to haproxy.cfg. Returns list of step dicts."""
+    """Apply an add / update / delete live and persist it to haproxy.cfg.
+
+    Returns (steps, old_cfg, new_cfg). Raises LiveError (with .steps) if nothing was changed."""
     if not has_runtime(server):
         raise LiveError("Live edits need a socket: stats source (runtime API with level admin)")
     if not NAME_RE.match(backend or "") or not NAME_RE.match(name or ""):
@@ -301,4 +331,4 @@ def change_backend_server(server, op, backend, name, host=None, port=None, weigh
     steps.append({"step": "persist", "ok": True, "detail": f"haproxy.cfg updated (backup {backup})"})
     ok, msg = save_server_state(server, new_cfg)
     steps.append({"step": "state", "ok": ok, "detail": msg})
-    return steps
+    return steps, cfg.out, new_cfg

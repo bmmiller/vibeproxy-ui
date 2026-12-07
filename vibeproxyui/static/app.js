@@ -300,8 +300,8 @@ async function tabStats(s, token) {
     $("#tbl").innerHTML = html + "</tbody></table>";
     $$("[data-rt]").forEach((b) => b.onclick = () => busy(b, async () => {
       const r = await api(`/api/servers/${s.id}/runtime`, { method: "POST", body: { proxy: b.dataset.px, svname: b.dataset.sv, state: b.dataset.rt } });
-      toast(r.ok ? `${b.dataset.px}/${b.dataset.sv} → ${b.dataset.rt}` + (r.state ? `
-${r.state}` : "") : (r.stdout || r.stderr),
+      toast(r.ok ? `Runtime API: set server ${b.dataset.px}/${b.dataset.sv} state ${b.dataset.rt}
+haproxy.cfg not changed` + (r.state ? `; ${r.state}` : "") : (r.stdout || r.stderr),
         !r.ok ? "err" : r.state && !r.state.startsWith("server state saved") ? "" : "ok");
       load(true);
     }));
@@ -334,9 +334,13 @@ function backendServerForm(s, backend, row, done) {
   const f = $("#bs-form");
   const send = async (body) => {
     const r = await api(`/api/servers/${s.id}/backend-server`, { method: "POST", body: { backend, ...body } });
-    $("#bs-steps").innerHTML = (r.steps || []).map((st) => `<div class="mono" style="margin-top:6px"><span class="${st.ok ? "" : "lvl-critical"}">${st.ok ? "✓" : "✗"}</span> ${esc(st.step)}: ${esc(st.detail)}</div>`).join("")
-      + (r.error ? `<div class="error" style="margin-top:8px">${esc(r.error)}</div>` : "");
-    if (r.ok) { toast("Applied live and saved to haproxy.cfg", "ok"); done(); }
+    $("#bs-steps").innerHTML = (r.error ? `<div class="error" style="margin-top:8px">${esc(r.error)}</div>` : "")
+      + `<div style="margin-top:12px">${changeHtml(r.change)}</div>`;
+    if (r.ok) {
+      toast("Applied live and saved to haproxy.cfg", "ok"); done();
+      f.classList.add("hidden"); $("#bs-save").classList.add("hidden"); $("#bs-del")?.classList.add("hidden");
+      $("#bs-cancel").textContent = "Done"; $("#bs-cancel").classList.add("primary");
+    }
     return r.ok;
   };
   $("#bs-cancel").onclick = closeModal;
@@ -344,13 +348,13 @@ function backendServerForm(s, backend, row, done) {
     const body = { op: isNew ? "add" : "update", name: isNew ? f.name.value.trim() : row.svname, weight: f.weight.value };
     if (isNew || f.host.value !== host || f.port.value !== port) { body.host = f.host.value.trim(); body.port = f.port.value; }
     if (isNew) body.check = f.check.checked;
-    if (await send(body)) setTimeout(closeModal, 900);
+    await send(body);
   });
   if (!isNew) $("#bs-del").onclick = (e) => {
     if (!confirm(`Remove ${backend}/${row.svname}?
 
 It is put in maintenance, its sessions are closed, then it is deleted live and removed from haproxy.cfg.`)) return;
-    busy(e.target, async () => { if (await send({ op: "delete", name: row.svname })) setTimeout(closeModal, 900); });
+    busy(e.target, async () => { await send({ op: "delete", name: row.svname }); });
   };
 }
 
@@ -452,19 +456,111 @@ async function tabNetwork(s) {
   draw();
 }
 
+// ---------------------------------------------------------- change log ----
+// What a change made from the UI did: the commands it sent and its diff of haproxy.cfg.
+function diffHtml(diff) {
+  if (!diff) return `<div class="muted">haproxy.cfg was not changed.</div>`;
+  return `<pre class="diff">${diff.replace(/\n$/, "").split("\n").map((l) => {
+    const c = l.startsWith("+++") || l.startsWith("---") ? "d-file" : l.startsWith("@@") ? "d-hunk" : l.startsWith("+") ? "d-add" : l.startsWith("-") ? "d-del" : "";
+    return `<span class="${c}">${esc(l) || " "}</span>`;
+  }).join("")}</pre>`;
+}
+
+function diffCounts(diff) {
+  const lines = (diff || "").split("\n");
+  return { add: lines.filter((l) => l.startsWith("+") && !l.startsWith("+++")).length, del: lines.filter((l) => l.startsWith("-") && !l.startsWith("---")).length };
+}
+
+function commandsHtml(cmds) {
+  const list = (cmds || []).filter((c) => !c.read_only);
+  if (!list.length) return `<div class="muted">None</div>`;
+  return `<div class="cmds">${list.map((c) => `<div class="cmd"><span class="${c.ok ? "ok-mark" : "lvl-critical"}">${c.ok ? "✓" : "✗"}</span>
+    <span class="badge">${c.kind === "runtime" ? "Runtime API" : esc(c.step || "shell")}</span> <span class="mono">${esc(c.cmd)}</span>
+    ${c.out ? `<div class="mono muted cmd-out">→ ${esc(c.out)}</div>` : ""}</div>`).join("")}</div>`;
+}
+
+function changeHtml(ch) {
+  if (!ch) return "";
+  return `<div class="change">
+    <div class="row" style="gap:8px"><span class="badge ${ch.ok ? "UP" : "DOWN"}">${ch.ok ? "applied" : "failed"}</span><b>${esc(ch.summary)}</b>
+      <span class="muted">${esc(ch.source)} · ${esc(ch.username || "system")} · ${fmtTime(ch.ts)}</span></div>
+    ${ch.note ? `<div class="hint" style="margin-top:6px">${esc(ch.note)}</div>` : ""}
+    <h3>Commands sent</h3>${commandsHtml(ch.commands)}
+    <h3>Change to haproxy.cfg</h3>${diffHtml(ch.diff)}</div>`;
+}
+
+function showChange(ch) {
+  openModal(`<h2>What this change did</h2>${changeHtml(ch)}<div class="modal-actions"><button class="btn primary" id="ch-close">Close</button></div>`);
+  $("#ch-close").onclick = closeModal;
+}
+
+// --------------------------------------------------------------- config ----
+function cfgHighlight(text) {
+  const rest = (t) => { const i = t.search(/\s#/); return i < 0 ? esc(t) : esc(t.slice(0, i)) + `<span class="c-com">${esc(t.slice(i))}</span>`; };
+  return text.replace(/\n$/, "").split("\n").map((line, i) => {
+    let h;
+    const com = line.match(/^(\s*)(#.*)$/), sec = line.match(/^(\S+)(.*)$/), kw = line.match(/^(\s+)(\S+)(.*)$/);
+    if (com) h = `${com[1]}<span class="c-com">${esc(com[2])}</span>`;
+    else if (sec) h = `<span class="c-sec">${esc(sec[1])}</span><span class="c-name">${rest(sec[2])}</span>`;
+    else if (kw) h = `${kw[1]}<span class="c-kw">${esc(kw[2])}</span>${rest(kw[3])}`;
+    else h = esc(line);
+    return `<div class="ln"><span class="n">${i + 1}</span><span class="t">${h || " "}</span></div>`;
+  }).join("");
+}
+
 async function tabConfig(s) {
-  $("#tab").innerHTML = `<div class="grid" style="grid-template-columns: 1fr 280px; align-items:start">
-    <div><textarea id="cfg" class="code" spellcheck="false">Loading…</textarea>
-      <div class="row" style="margin-top:10px">
-        <button class="btn" data-mode="validate">Validate</button>
-        <button class="btn" data-mode="save">Save</button>
-        <button class="btn primary" data-mode="save_reload">Save &amp; reload</button>
-        <button class="btn" data-mode="save_restart">Save &amp; restart</button>
-        <button class="btn ghost" id="reload-cfg">Discard changes</button></div>
-      <div id="steps"></div></div>
-    <div class="card"><h2>Backups</h2><div class="hint" style="margin-bottom:8px">A backup is made each time you save. Click one to load it into the editor.</div><div id="backups" class="mono"></div></div></div>`;
-  const loadCfg = async () => {
-    try { $("#cfg").value = (await api(`/api/servers/${s.id}/config`)).content; } catch (e) { $("#cfg").value = ""; toast(e.message, "err"); }
+  const st = tabConfig.state ||= {};
+  if (st.server !== s.id) Object.assign(st, { server: s.id, mode: "view", draft: null });
+  $("#tab").innerHTML = `<div class="grid cfg-grid">
+    <div>
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <div class="seg"><button data-view="view">Current config</button><button data-view="edit">Edit</button></div>
+        <div class="row"><span id="dirty" class="pill hidden"><span class="dot amber"></span>unsaved edits</span>
+          <span class="muted mono" id="cfg-meta"></span><button class="btn small" id="cfg-refresh">Refresh</button></div></div>
+      <div id="cfg-view" class="cfg-view">Loading…</div>
+      <div id="cfg-edit" class="hidden"><textarea id="cfg" class="code" spellcheck="false"></textarea>
+        <div class="row" style="margin-top:10px">
+          <button class="btn" id="review">Review changes</button>
+          <button class="btn" data-mode="validate">Validate</button>
+          <button class="btn" data-mode="save">Save…</button>
+          <button class="btn primary" data-mode="save_reload">Save &amp; reload…</button>
+          <button class="btn" data-mode="save_restart">Save &amp; restart…</button>
+          <button class="btn ghost" id="discard">Discard edits</button></div>
+        <div class="hint" style="margin-top:6px">Every save shows the diff first. It is validated with <span class="mono">haproxy -c</span> before it replaces the file, and the old file is kept as a backup.</div></div>
+      <div id="steps"></div>
+    </div>
+    <div>
+      <div class="card"><h2>Recent changes</h2><div class="hint" style="margin-bottom:8px">Every change made from VibeProxyUI: what it did to haproxy.cfg and the commands it sent. Click one for details.</div>
+        <div id="changes" class="change-list"></div></div>
+      <div class="card" style="margin-top:14px"><h2>Backups</h2><div class="hint" style="margin-bottom:8px">Made on each save. Click one to load it into the editor.</div><div id="backups" class="mono"></div></div>
+    </div></div>`;
+  let current = "";
+  const setDirty = () => { st.draft = $("#cfg").value; $("#dirty").classList.toggle("hidden", st.draft === current); };
+  const setMode = (m) => {
+    st.mode = m;
+    $$("[data-view]").forEach((b) => b.classList.toggle("active", b.dataset.view === m));
+    $("#cfg-view").classList.toggle("hidden", m !== "view"); $("#cfg-edit").classList.toggle("hidden", m !== "edit");
+    if (m === "edit") $("#cfg").focus();
+  };
+  const loadCfg = async (keepDraft = true) => {
+    try {
+      const d = await api(`/api/servers/${s.id}/config`);
+      current = d.content;
+      $("#cfg-view").innerHTML = cfgHighlight(current);
+      $("#cfg-meta").textContent = `${d.path} · ${current.replace(/\n$/, "").split("\n").length} lines`;
+      $("#cfg").value = keepDraft && st.draft != null ? st.draft : current;
+      setDirty();
+    } catch (e) { $("#cfg-view").innerHTML = `<div class="empty lvl-critical">${esc(e.message)}</div>`; }
+  };
+  const loadChanges = async () => {
+    const ch = (await api(`/api/servers/${s.id}/changes?limit=30`)).changes;
+    $("#changes").innerHTML = ch.length ? ch.map((c) => {
+      const n = diffCounts(c.diff);
+      return `<a href="#" data-ch="${c.id}"><div class="row" style="justify-content:space-between;gap:6px"><span><span class="${c.ok ? "ok-mark" : "lvl-critical"}">${c.ok ? "✓" : "✗"}</span> ${esc(c.summary)}</span>
+        <span class="mono">${c.diff ? `<span class="d-add-t">+${n.add}</span> <span class="d-del-t">−${n.del}</span>` : c.ok ? `<span class="muted">live only</span>` : `<span class="muted">not applied</span>`}</span></div>
+        <div class="muted" style="font-size:12px">${esc(c.source)} · ${esc(c.username || "system")} · ${ago(c.ts)}</div></a>`;
+    }).join("") : `<span class="muted">No changes yet.</span>`;
+    $$("[data-ch]").forEach((a) => a.onclick = (e) => { e.preventDefault(); showChange(ch.find((c) => c.id == a.dataset.ch)); });
   };
   const loadBackups = async () => {
     const b = (await api(`/api/servers/${s.id}/config/backups`)).backups;
@@ -472,23 +568,53 @@ async function tabConfig(s) {
     $$("[data-bak]").forEach((a) => a.onclick = async (e) => {
       e.preventDefault();
       $("#cfg").value = (await api(`/api/servers/${s.id}/config/backup?path=${encodeURIComponent(a.dataset.bak)}`)).content;
+      setDirty(); setMode("edit");
       toast("Backup loaded into the editor. Save to restore it.");
     });
   };
-  $("#cfg").addEventListener("keydown", (e) => {
-    if (e.key === "Tab") { e.preventDefault(); const t = e.target, p = t.selectionStart; t.setRangeText("    ", p, t.selectionEnd, "end"); }
-  });
-  $("#reload-cfg").onclick = loadCfg;
-  $$("[data-mode]").forEach((b) => b.onclick = () => busy(b, async () => {
-    const mode = b.dataset.mode;
+  const review = async () => (await api(`/api/servers/${s.id}/config/diff`, { method: "POST", body: { content: $("#cfg").value } }));
+  const apply = async (mode, btn) => busy(btn, async () => {
     const r = await api(`/api/servers/${s.id}/config`, { method: "POST", body: { content: $("#cfg").value, mode } });
-    $("#steps").innerHTML = r.steps.map((st) => `<div style="margin-top:12px"><b>${esc(st.step)}</b> <span class="${st.ok ? "" : "lvl-critical"}">${st.ok ? "ok" : "failed"}</span>
-      ${st.command ? `<span class="muted mono"> $ ${esc(st.command)}</span>` : ""}${st.backup ? `<span class="muted mono"> backup: ${esc(st.backup)}</span>` : ""}
-      ${(st.stdout || st.stderr).trim() ? `<pre class="out">${esc((st.stdout + "\n" + st.stderr).trim())}</pre>` : ""}</div>`).join("");
-    toast(r.ok ? (mode === "validate" ? "Configuration is valid" : "Configuration applied") : "Failed — see details below", r.ok ? "ok" : "err");
-    if (r.ok && mode !== "validate") loadBackups();
-  }));
-  await Promise.all([loadCfg(), loadBackups().catch(() => {})]);
+    $("#steps").innerHTML = r.steps.map((x) => `<div style="margin-top:12px"><b>${esc(x.step)}</b> <span class="${x.ok ? "" : "lvl-critical"}">${x.ok ? "ok" : "failed"}</span>
+      ${x.command ? `<span class="muted mono"> $ ${esc(x.command)}</span>` : ""}${x.backup ? `<span class="muted mono"> backup: ${esc(x.backup)}</span>` : ""}
+      ${((x.stdout || "") + (x.stderr || "")).trim() ? `<pre class="out">${esc(((x.stdout || "") + "\n" + (x.stderr || "")).trim())}</pre>` : ""}</div>`).join("");
+    toast(r.ok ? (mode === "validate" ? "Configuration is valid" : "Configuration applied") : "Failed: see the details below", r.ok ? "ok" : "err");
+    if (mode !== "validate" && r.change) {
+      if (r.ok) { st.draft = null; await loadCfg(false); setMode("view"); }
+      showChange(r.change);
+      loadChanges(); loadBackups();
+    }
+  });
+  $$("[data-view]").forEach((b) => b.onclick = () => setMode(b.dataset.view));
+  $("#cfg").addEventListener("input", setDirty);
+  $("#cfg").addEventListener("keydown", (e) => {
+    if (e.key === "Tab") { e.preventDefault(); const t = e.target, p = t.selectionStart; t.setRangeText("    ", p, t.selectionEnd, "end"); setDirty(); }
+  });
+  $("#cfg-refresh").onclick = () => { loadCfg(); loadChanges(); };
+  $("#discard").onclick = () => { st.draft = null; $("#cfg").value = current; setDirty(); };
+  $("#review").onclick = (e) => busy(e.target, async () => {
+    const d = await review();
+    openModal(`<h2>Your edits</h2><p class="muted" style="margin-top:0">Compared with the file on the server: <span class="d-add-t">+${d.added}</span> <span class="d-del-t">−${d.removed}</span> lines.</p>
+      ${diffHtml(d.diff)}<div class="modal-actions"><button class="btn primary" id="rv-close">Close</button></div>`);
+    $("#rv-close").onclick = closeModal;
+  });
+  $$("[data-mode]").forEach((b) => b.onclick = async () => {
+    const mode = b.dataset.mode;
+    if (mode === "validate") return apply(mode, b);
+    const d = await review();
+    if (!d.diff) return toast("No changes to save. Use Reload or Restart at the top to apply the file as it is.");
+    const label = { save: "Save", save_reload: "Save & reload", save_restart: "Save & restart" }[mode];
+    openModal(`<h2>${label}: review the changes</h2>
+      <p class="muted" style="margin-top:0"><span class="d-add-t">+${d.added}</span> <span class="d-del-t">−${d.removed}</span> lines.
+      The new file is checked with <span class="mono">haproxy -c</span> first; if HAProxy rejects it, nothing changes.
+      ${mode === "save" ? "HAProxy keeps running the old config until the next reload." : mode === "save_restart" ? "A restart drops open connections." : "A reload is graceful: open connections finish on the old config."}</p>
+      ${diffHtml(d.diff)}
+      <div class="modal-actions"><button class="btn" id="rv-cancel">Cancel</button><button class="btn primary" id="rv-apply">${label}</button></div>`);
+    $("#rv-cancel").onclick = closeModal;
+    $("#rv-apply").onclick = () => { closeModal(); apply(mode, b); };
+  });
+  setMode(st.mode);
+  await Promise.all([loadCfg(), loadChanges().catch(() => {}), loadBackups().catch(() => {})]);
 }
 
 async function tabEvents(s, token) {

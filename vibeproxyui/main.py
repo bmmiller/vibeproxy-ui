@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from starlette.concurrency import run_in_threadpool
 
-from . import __version__, alerts, certs, db, haproxy, live, netinfo, remote, services
+from . import __version__, alerts, certs, changes, db, haproxy, live, netinfo, remote, services
 
 logging.basicConfig(level=os.environ.get("VIBEPROXYUI_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -246,6 +246,7 @@ def delete_server(server_id: int, user=Depends(require_user)):
         c.execute("DELETE FROM servers WHERE id=?", (server_id,))
         c.execute("DELETE FROM metrics WHERE server_id=?", (server_id,))
         c.execute("DELETE FROM backend_state WHERE server_id=?", (server_id,))
+        c.execute("DELETE FROM config_changes WHERE server_id=?", (server_id,))
     services.LATEST.pop(server_id, None)
     db.log_event(None, "system", "info", f"Server '{s['name']}' removed by {user}")
     return {"ok": True}
@@ -387,19 +388,28 @@ async def runtime_action(server_id: int, request: Request, user=Depends(require_
     target = f"{body.get('proxy', '')}/{body.get('svname', '')}"
     if not all(c.isalnum() or c in "-_./:" for c in target):
         raise HTTPException(400, "Invalid backend/server name")
-    try:
-        res = await run_in_threadpool(haproxy.runtime_cmd, s, f"set server {target} state {state}")
-    except haproxy.StatsError as e:
-        raise HTTPException(400, str(e))
-    ok = res.ok and not res.out.strip()
-    state_msg = ""
-    if ok:
-        _, state_msg = await run_in_threadpool(live.save_server_state, s)
+    cmd = f"set server {target} state {state}"
+
+    def work():
+        with live.tracking() as cmds:
+            try:
+                res = haproxy.runtime_cmd(s, cmd)
+            except haproxy.StatsError as e:
+                raise HTTPException(400, str(e))
+            ok = res.ok and not res.out.strip()
+            live.note_cmd(cmd, ok, res.out or res.err)
+            state_msg = live.save_server_state(s)[1] if ok else ""
+            change = changes.record(server_id, user, "server state", f"{target} → {state}", ok, commands=list(cmds),
+                                    note="haproxy.cfg not changed. " + (state_msg[:1].upper() + state_msg[1:] + "." if state_msg else "")
+                                    + (" The state is reloaded from that file after a reload or restart." if ok else ""))
+        return res, ok, state_msg, change
+
+    res, ok, state_msg, change = await run_in_threadpool(work)
     db.log_event(server_id, "action", "info" if ok else "warning",
                  f"{user} set {target} to {state}: {'ok' if ok else (res.out or res.err).strip()}"
                  + (f"; {state_msg}" if state_msg else ""))
     await run_in_threadpool(services.fetch, s)
-    return res.as_dict() | {"ok": ok, "state": state_msg}
+    return res.as_dict() | {"ok": ok, "state": state_msg, "change": change}
 
 
 @app.post("/api/servers/{server_id}/backend-server")
@@ -415,18 +425,34 @@ async def backend_server(server_id: int, request: Request, user=Depends(require_
     port = b.get("port")
     port = None if port in (None, "") else int(port)
     host = (b.get("host") or "").strip() or None
+    target = f"{b.get('backend')}/{b.get('name')}"
+    verb = dict(add="add", update="update", delete="remove")[op]
+
+    def work():
+        with live.tracking() as cmds:
+            try:
+                steps, old, new = live.change_backend_server(s, op, b.get("backend", ""), b.get("name", ""),
+                                                             host, port, weight, bool(b.get("check")))
+            except live.LiveError as e:
+                change = changes.record(server_id, user, "backend server", f"{verb} {target}", False,
+                                        commands=list(cmds), note=f"{e}")
+                return False, getattr(e, "steps", []), change, str(e)
+            note = next((st["detail"] for st in steps if st["step"] == "persist"), "")
+            change = changes.record(server_id, user, "backend server", f"{verb} {target}", True, old, new,
+                                    list(cmds), note=f"Applied live, no reload. {note}")
+            return True, steps, change, ""
+
     try:
-        steps = await run_in_threadpool(live.change_backend_server, s, op, b.get("backend", ""), b.get("name", ""),
-                                        host, port, weight, bool(b.get("check")))
-    except live.LiveError as e:
-        db.log_event(server_id, "action", "warning", f"{user} {op} server {b.get('backend')}/{b.get('name')} failed: {e}")
-        return {"ok": False, "error": str(e), "steps": getattr(e, "steps", [])}
+        ok, steps, change, err = await run_in_threadpool(work)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    if not ok:
+        db.log_event(server_id, "action", "warning", f"{user} {op} server {target} failed: {err}")
+        return {"ok": False, "error": err, "steps": steps, "change": change}
     db.log_event(server_id, "action", "info", f"{user} {dict(add='added', update='updated', delete='removed')[op]} server {b.get('backend')}/{b.get('name')} live"
                  + (f" ({host}:{port})" if host else "") + (f" weight {weight}" if weight is not None else ""))
     await run_in_threadpool(services.fetch, s)
-    return {"ok": True, "steps": steps}
+    return {"ok": True, "steps": steps, "change": change}
 
 
 # --------------------------------------------------------------- actions ----
@@ -476,6 +502,8 @@ async def save_config(server_id: int, request: Request, user=Depends(require_use
 
     def work():
         steps = []
+        old = remote.read_file(s, path)
+        old = old.out if old.ok else None
         w = remote.write_file(s, tmp, content)
         steps.append({"step": "upload", **w.as_dict()})
         if not w.ok:
@@ -489,22 +517,59 @@ async def save_config(server_id: int, request: Request, user=Depends(require_use
         b = remote.run(s, f"cp -p {shlex.quote(path)} {shlex.quote(backup)} 2>/dev/null; mv {shlex.quote(tmp)} {shlex.quote(path)}")
         steps.append({"step": "install", "backup": backup, **b.as_dict()})
         if not b.ok:
-            return False, steps
+            return False, steps, old
         if mode in ("save_reload", "save_restart"):
             action = "reload" if mode == "save_reload" else "restart"
             r, state_msg = live.service_with_state(s, action)
             if state_msg:
                 steps.append({"step": "server state", "ok": state_msg.startswith("server state saved"),
                               "stdout": state_msg, "stderr": ""})
-            steps.append({"step": action, **r.as_dict()})
-            return r.ok, steps
-        return True, steps
+            steps.append({"step": action, "command": remote.service_cmd(s, action), **r.as_dict()})
+            return r.ok, steps, old
+        return True, steps, old
 
-    ok, steps = await run_in_threadpool(work)
+    def work_logged():
+        with live.tracking() as cmds:
+            ok, steps, old = work()
+            change = None
+            if mode != "validate" and any(st["step"] == "install" for st in steps):
+                shell = [{"kind": "shell", "step": st["step"], "cmd": st.get("command") or
+                          ("mv <temp file> " + path if st["step"] == "install" else ""),
+                          "ok": st.get("ok", True), "out": ((st.get("stderr") or st.get("stdout") or "")).strip()[-400:]}
+                         for st in steps if st["step"] in ("validate", "install", "reload", "restart")]
+                change = changes.record(server_id, user, "editor", {"save": "Saved config", "save_reload": "Saved config and reloaded",
+                                        "save_restart": "Saved config and restarted"}.get(mode, mode), ok, old, content,
+                                        list(cmds) + shell,
+                                        note=next((f"Backup: {st['backup']}" for st in steps if st.get("backup")), ""))
+        return ok, steps, change
+
+    ok, steps, change = await run_in_threadpool(work_logged)
     if mode != "validate":
         db.log_event(server_id, "config", "info" if ok else "warning",
                      f"{user} {'applied' if ok else 'failed to apply'} config on {s['name']} ({mode})")
-    return {"ok": ok, "steps": steps}
+    return {"ok": ok, "steps": steps, "change": change}
+
+
+@app.post("/api/servers/{server_id}/config/diff")
+async def config_diff(server_id: int, request: Request, user=Depends(require_user)):
+    """Diff of the editor's text against the file on the server, to review before saving."""
+    s = _get_server(server_id)
+    content = (await request.json()).get("content", "")
+    if not content.endswith("\n"):
+        content += "\n"
+    cur = await run_in_threadpool(remote.read_file, s, s["config_path"])
+    if not cur.ok:
+        raise HTTPException(502, f"Could not read {s['config_path']}: {cur.err.strip()}")
+    d = changes.diff(cur.out, content)
+    lines = d.splitlines()
+    return {"diff": d, "added": sum(1 for l in lines if l.startswith("+") and not l.startswith("+++")),
+            "removed": sum(1 for l in lines if l.startswith("-") and not l.startswith("---"))}
+
+
+@app.get("/api/servers/{server_id}/changes")
+def config_changes(server_id: int, limit: int = 50, user=Depends(require_user)):
+    _get_server(server_id)
+    return {"changes": changes.recent(server_id, max(1, min(limit, 500)))}
 
 
 @app.get("/api/servers/{server_id}/config/backups")
@@ -647,7 +712,7 @@ async def deploy_cert(cert_id: int, user=Depends(require_user)):
     c = db.one("SELECT * FROM certificates WHERE id=?", (cert_id,))
     if not c:
         raise HTTPException(404, "Certificate not found")
-    ok, detail = await run_in_threadpool(certs.deploy, c)
+    ok, detail = await run_in_threadpool(certs.deploy, c, True, user)
     db.log_event(c["server_id"], "acme", "info" if ok else "warning", f"{user} deployed '{c['name']}': {detail}")
     return {"ok": ok, "output": detail}
 

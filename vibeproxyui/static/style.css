@@ -122,3 +122,29 @@ pre.out { background: var(--bg); border: 1px solid var(--line); border-radius: 8
   border-radius: 8px; max-width: 420px; box-shadow: 0 6px 20px rgba(0,0,0,.35); white-space: pre-wrap; }
 .toast.err { border-left-color: var(--red); } .toast.ok { border-left-color: var(--green); }
 .empty { text-align: center; padding: 50px 20px; color: var(--muted); }
+
+/* config tab: view / edit, diffs, change log */
+.cfg-grid { grid-template-columns: 1fr 340px; align-items: start; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.seg button { background: transparent; color: var(--muted); border: 0; padding: 6px 14px; cursor: pointer; font: inherit; }
+.seg button.active { background: var(--panel2); color: var(--text); font-weight: 600; }
+.cfg-view { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; font-family: var(--mono); font-size: 13px;
+  line-height: 1.5; max-height: 72vh; overflow: auto; padding: 8px 0; }
+.cfg-view .ln { display: grid; grid-template-columns: 52px 1fr; white-space: pre; }
+.cfg-view .ln:hover { background: var(--panel); }
+.cfg-view .n { color: var(--muted); opacity: .55; text-align: right; padding-right: 14px; user-select: none; }
+.c-com { color: var(--muted); font-style: italic; } .c-sec { color: var(--violet); font-weight: 700; }
+.c-name { color: var(--cyan); } .c-kw { color: #7cb4ff; }
+pre.diff { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 0; font-family: var(--mono);
+  font-size: 12.5px; line-height: 1.5; max-height: 52vh; overflow: auto; margin: 0; }
+pre.diff span { display: block; padding: 0 12px; white-space: pre; }
+.d-add { color: var(--green); background: rgba(34,197,94,.10); } .d-del { color: var(--red); background: rgba(239,68,68,.10); }
+.d-hunk { color: var(--cyan); opacity: .8; } .d-file { color: var(--muted); }
+.d-add-t { color: var(--green); } .d-del-t { color: var(--red); } .ok-mark { color: var(--green); }
+.change h3 { font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 16px 0 6px; }
+.cmds .cmd { padding: 5px 0; border-bottom: 1px dashed var(--line); }
+.cmds .cmd:last-child { border-bottom: 0; }
+.cmd-out { margin: 2px 0 0 22px; white-space: pre-wrap; }
+.change-list a { display: block; padding: 8px 0; border-bottom: 1px solid var(--line); color: var(--text); text-decoration: none; }
+.change-list a:last-child { border-bottom: 0; }
+.change-list a:hover { color: var(--accent); }

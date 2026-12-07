@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from . import alerts, db, live, remote
+from . import alerts, changes, db, live, remote
 
 log = logging.getLogger("vibeproxyui.certs")
 
@@ -128,8 +128,18 @@ def cert_info(pem_bytes):
 
 # -------------------------------------------------------------- deploy ----
 
-def deploy(cert, reload=True):
-    """Write fullchain+key as one PEM into the HAProxy cert directory and reload HAProxy."""
+def deploy(cert, reload=True, user="acme"):
+    """Write fullchain+key as one PEM into the HAProxy cert directory, load it live (or reload HAProxy),
+    and record what was done in the change log."""
+    with live.tracking() as cmds:
+        ok, msg = _deploy(cert, reload)
+        if cert.get("server_id") and db.one("SELECT id FROM servers WHERE id=?", (cert["server_id"],)):
+            changes.record(cert["server_id"], user, "certificate", f"install certificate {cert['name']}", ok,
+                           commands=list(cmds), note=msg + ". haproxy.cfg not changed; certificate contents not shown.")
+    return ok, msg
+
+
+def _deploy(cert, reload=True):
     server = db.one("SELECT * FROM servers WHERE id=?", (cert["server_id"],))
     if not server:
         return False, "Target server no longer exists"
@@ -222,7 +232,7 @@ def issue(cert_id, force=False, user="system"):
         db.execute("UPDATE certificates SET status='valid', last_error='', expires_at=?, issuer=? WHERE id=?",
                    (info["not_after"], info["issuer"], cert_id))
         if changed:
-            dok, detail = deploy(cert)
+            dok, detail = deploy(cert, user=user)
             output += f"\n\n{'Deployed' if dok else 'Deploy FAILED'}: {detail}"
             if not dok:
                 db.execute("UPDATE certificates SET status='error', last_error=? WHERE id=?", (detail, cert_id))
