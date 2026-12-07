@@ -1,0 +1,124 @@
+# VibeProxyUI
+
+A free, self-hosted web panel for HAProxy, in the spirit of Roxy-WI. It runs as a Docker container
+next to the official [`haproxy`](https://hub.docker.com/_/haproxy/) image. It can also manage HAProxy on
+other machines over SSH (systemd).
+
+| Feature | What it does |
+|---|---|
+| **Dashboard and live stats** | Every frontend, backend and server, with status, sessions, rates, traffic, 5xx and errors |
+| **Metrics** | Scrapes stats every 15 s into SQLite (kept 7 days by default) and draws charts. Also exposes `/metrics` for **Prometheus/Grafana** |
+| **Backend checker** | Watches each backend server's state (UP / DOWN / MAINT / DRAIN). Logs every change and alerts on it |
+| **Auto start** | Watchdog that starts HAProxy again if it stops, with retry limits and a cool-down |
+| **Let's Encrypt / ACME** | Issues certificates with certbot (HTTP-01 through HAProxy, or Cloudflare DNS-01 for wildcards), installs them in HAProxy, reloads, and renews automatically. Works with any ACME CA (Let's Encrypt, ZeroSSL/Google with EAB, step-ca, ...) |
+| **Config editor** | Edit `haproxy.cfg` → upload to a temp file → validate with `haproxy -c` → back up → install → reload. Restore from backups |
+| **Runtime actions** | Put servers in ready / drain / maint through the HAProxy runtime API |
+| **Alerts** | Slack, Telegram, any JSON webhook (ntfy, n8n, …), email |
+
+## Quick start (Docker)
+
+```bash
+docker compose up -d --build
+docker compose logs vibeproxyui | grep password     # first-run admin password
+```
+
+Open **http://localhost:8080** and sign in as `admin`. To choose the password up front, set `VIBEPROXYUI_ADMIN_PASSWORD`
+in `docker-compose.yml` before the first start.
+
+The compose file starts:
+
+* `vibeproxyui`: the panel (port 8080).
+* `haproxy`: `haproxy:lts` on ports 80, 443 and 8404 (stats page). VibeProxyUI registers it automatically on first run.
+* `web1`, `web2`: demo backends. Delete them and edit `haproxy/haproxy.cfg` to use your real servers.
+
+### How the containers are wired
+
+```
+            ./haproxy/  (haproxy.cfg + certs/)   ← bind-mounted into BOTH containers at /usr/local/etc/haproxy
+                 │
+ ┌───────────────┴──────────┐      docker.sock       ┌──────────────────────┐
+ │ vibeproxyui              │ ─────────────────────▶ │ haproxy (official)   │
+ │  • writes config / certs │  start/stop/restart,   │  :80 :443 :8404      │
+ │  • docker exec haproxy -c│  reload = kill -s HUP  │  runtime API :9999   │
+ │  • runtime API :9999 ◀───┼────────────────────────┤  (compose net only)  │
+ │  • ACME challenge answers◀─── /.well-known/acme-challenge/ forwarded ────┤
+ └──────────────────────────┘                        └──────────────────────┘
+```
+
+* Mount the **directory** `./haproxy`, not just the file. Config saves and certificate installs replace files with a rename.
+* HAProxy is reloaded with `SIGHUP`. The image runs in master-worker mode, so the reload is graceful.
+  If the new config fails to load, the old worker keeps serving traffic.
+* **Security:** mounting `/var/run/docker.sock` gives VibeProxyUI root-level control of the Docker host.
+  Don't expose port 8080 to the internet. Keep it behind a VPN or firewall, or put it behind HAProxy
+  with an IP allow-list. Never publish port 9999 (the runtime API).
+
+## Let's Encrypt / ACME
+
+1. Point your domain's DNS at the HAProxy host. Make sure ports 80 and 443 are reachable from the internet.
+2. **Certificates → New certificate**: enter a name and the domains, then pick the CA (`letsencrypt`, or `letsencrypt-staging` while you test).
+   Accept the CA's terms, then click **Issue**.
+3. VibeProxyUI runs certbot, which answers the HTTP-01 challenge. The bundled `haproxy.cfg` forwards
+   `/.well-known/acme-challenge/` to VibeProxyUI. VibeProxyUI then writes `certs/<name>.pem` (full chain + key),
+   gives it to the container's `haproxy` user, validates the config, and reloads HAProxy.
+4. The **Cert renewal** service renews certificates when they have fewer than 30 days left. Failures send an alert
+   and retry every 6 hours. Prometheus gets `vibeproxyui_certificate_expiry_timestamp_seconds`.
+
+HAProxy loads every `.pem` in `certs/` and picks one by SNI (`bind *:443 ssl crt /usr/local/etc/haproxy/certs/`).
+On first start, VibeProxyUI puts a self-signed `00-default.pem` there because HAProxy won't start with an empty folder.
+Once your certificate works, uncomment the HTTPS redirect line in `haproxy.cfg`.
+
+* **Wildcards** (`*.example.com`) need **DNS-01 via Cloudflare**. Use an API token with *Zone → DNS → Edit*.
+* **Other CAs**: choose `zerossl`, `google` or `buypass`, or enter a custom ACME directory URL (step-ca, an internal CA).
+  Fill in the EAB key ID and HMAC key if the CA requires them.
+* Account data and certbot's lineage live in the `vibeproxyui-data` volume (`/data/letsencrypt`).
+
+## Prometheus / Grafana
+
+```yaml
+scrape_configs:
+  - job_name: vibeproxyui
+    static_configs: [{ targets: ["vibeproxyui:8080"] }]
+    # if you set a token under Settings:
+    # authorization: { credentials: "<token>" }
+```
+
+Metrics: `vibeproxyui_stats_up`, `vibeproxyui_service_running`, `vibeproxyui_server_up{proxy,sv,status}`,
+`vibeproxyui_current_sessions`, `vibeproxyui_request_rate`, `vibeproxyui_bytes_in_total` / `_out_total`,
+`vibeproxyui_http_responses_total{code}`, `vibeproxyui_response_time_ms`, `vibeproxyui_connection_errors_total`,
+`vibeproxyui_check_failures_total`, `vibeproxyui_certificate_expiry_timestamp_seconds`.
+
+## Managing other HAProxy hosts
+
+Under **Servers → Add server**, set **Host** to the machine's IP and add SSH details (key path or password,
+optional `sudo -n`). Leave *Docker container* blank to use `systemctl`, or fill it in if HAProxy runs in Docker on that host.
+For the stats source, use the HTTP stats page (`http://10.0.0.5:8404/stats`) or the runtime socket
+(`socket:/run/haproxy/admin.sock`, which needs `socat` on that host). Every command can be overridden per server.
+Mount SSH keys into the container, for example `- ./keys:/keys:ro`.
+
+For HTTP-01 certificates on a remote HAProxy, forward `/.well-known/acme-challenge/` from that HAProxy to VibeProxyUI's
+address on port 8080. The certificate is copied over SSH.
+
+## Configuration
+
+| Env var | Default | |
+|---|---|---|
+| `VIBEPROXYUI_ADMIN_PASSWORD` | random, printed once | initial `admin` password |
+| `VIBEPROXYUI_PORT` | `8080` | |
+| `VIBEPROXYUI_DB` | `/data/vibeproxyui.db` | |
+| `VIBEPROXYUI_SECRET` | generated | session signing key |
+| `VIBEPROXYUI_DEFAULT_CERT_DIR` | `/usr/local/etc/haproxy/certs` | where the fallback cert is created |
+| `VIBEPROXYUI_AUTOSTART_GRACE` | `60` | seconds after start before the watchdog acts |
+| `VIBEPROXYUI_SEED_*` | | registers one server on first run (see compose file) |
+
+Intervals, retention, alert channels and service on/off switches are under **Settings** in the UI.
+
+## Running without Docker
+
+```bash
+pip install -r requirements.txt
+VIBEPROXYUI_DB=./data/vibeproxyui.db python -m vibeproxyui
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE).

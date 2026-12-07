@@ -1,0 +1,561 @@
+"use strict";
+// VibeProxyUI front end: plain JS, no build step, no external requests.
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const view = $("#view");
+let refreshTimer = null;
+let routeToken = 0;
+
+// ------------------------------------------------------------------ api ----
+async function api(path, opts = {}) {
+  const init = { method: opts.method || "GET", headers: {} };
+  if (opts.body !== undefined) { init.body = JSON.stringify(opts.body); init.headers["Content-Type"] = "application/json"; }
+  const r = await fetch(path, init);
+  if (r.status === 401 && path !== "/api/login") { showLogin(); throw new Error("Not logged in"); }
+  const data = r.headers.get("content-type")?.includes("json") ? await r.json() : await r.text();
+  if (!r.ok) throw new Error(data?.detail || `HTTP ${r.status}`);
+  return data;
+}
+
+function toast(msg, kind = "") {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`; el.textContent = msg;
+  $("#toasts").appendChild(el);
+  setTimeout(() => el.remove(), kind === "err" ? 8000 : 4000);
+}
+
+async function busy(btn, fn) {
+  btn.disabled = true;
+  try { return await fn(); } catch (e) { toast(e.message, "err"); } finally { btn.disabled = false; }
+}
+
+// --------------------------------------------------------------- format ----
+const fmtNum = (n) => n == null ? "–" : n >= 1e9 ? (n / 1e9).toFixed(1) + "G" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? (n / 1e3).toFixed(1) + "k" : String(Math.round(n * 100) / 100);
+const fmtBytes = (n) => { if (n == null) return "–"; const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + " " + u[i]; };
+const fmtBits = (n) => { const u = ["b/s", "kb/s", "Mb/s", "Gb/s"]; let i = 0; while (n >= 1000 && i < 3) { n /= 1000; i++; } return n.toFixed(i ? 1 : 0) + " " + u[i]; };
+const fmtTime = (ts) => ts ? new Date(ts * 1000).toLocaleString() : "–";
+const ago = (ts) => { if (!ts) return "–"; const s = Math.max(0, Date.now() / 1000 - ts); return s < 60 ? `${Math.round(s)}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : s < 86400 ? `${Math.round(s / 3600)}h ago` : `${Math.round(s / 86400)}d ago`; };
+const statusWord = (s) => { s = (s || "").toUpperCase(); if (s.includes("MAINT")) return "MAINT"; return (s.split(" ")[0] || "?"); };
+
+// ---------------------------------------------------------------- auth ----
+function showLogin() {
+  clearInterval(refreshTimer);
+  $("#app").classList.add("hidden"); $("#login").classList.remove("hidden");
+  $("#login-form [name=password]").focus();
+}
+
+$("#login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try {
+    await api("/api/login", { method: "POST", body: { username: f.get("username"), password: f.get("password") } });
+    $("#login-error").textContent = ""; e.target.reset(); boot();
+  } catch (err) { $("#login-error").textContent = err.message; }
+});
+
+$("#logout").addEventListener("click", async () => { await api("/api/logout", { method: "POST" }); showLogin(); });
+
+async function boot() {
+  try { const me = await api("/api/me"); $("#whoami").textContent = me.username; } catch { return; }
+  $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
+  route();
+  refreshServices();
+  if (!boot.started) { boot.started = true; setInterval(refreshServices, 10000); }
+}
+
+async function refreshServices() {
+  try {
+    const st = await api("/api/services");
+    const names = { metrics: "Metrics collector", checker: "Backend checker", autostart: "Auto start", acme: "Cert renewal" };
+    $("#svc-list").innerHTML = Object.entries(names).map(([k, label]) => {
+      const s = st[k]; const cls = !s.enabled ? "" : s.last_error ? "red" : s.last_run ? "green" : "amber";
+      const title = !s.enabled ? "disabled" : s.last_error ? s.last_error : s.last_run ? `last run ${ago(s.last_run)} (${s.last_duration}s)` : "starting";
+      return `<div title="${esc(title)}"><span class="dot ${cls}"></span>${label}</div>`;
+    }).join("");
+  } catch { /* ignore */ }
+}
+
+// --------------------------------------------------------------- router ----
+window.addEventListener("hashchange", route);
+
+function route() {
+  clearInterval(refreshTimer);
+  const token = ++routeToken;
+  const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+  const page = parts[0] || "dashboard";
+  $$("nav a").forEach((a) => a.classList.toggle("active", a.dataset.nav === (page === "server" ? "servers" : page)));
+  const pages = { dashboard: pageDashboard, servers: pageServers, server: pageServer, certificates: pageCerts, events: pageEvents, settings: pageSettings };
+  (pages[page] || pageDashboard)(parts.slice(1), token);
+}
+
+function every(ms, fn, token) {
+  refreshTimer = setInterval(() => { if (token === routeToken) fn(); else clearInterval(refreshTimer); }, ms);
+}
+
+// ------------------------------------------------------------ dashboard ----
+async function pageDashboard(_, token) {
+  view.innerHTML = `
+    <div class="page-head"><div><h1>Dashboard</h1><div class="muted">All HAProxy instances at a glance</div></div>
+      <button class="btn primary" id="add">+ Add server</button></div>
+    <div id="cards" class="grid cards"></div>
+    <div class="card" style="margin-top:20px"><h2>Recent events</h2><div id="recent"></div></div>`;
+  $("#add").onclick = () => serverForm();
+  const load = async () => {
+    const [ov, ev] = await Promise.all([api("/api/overview"), api("/api/events?limit=12")]);
+    if (token !== routeToken) return;
+    $("#cards").innerHTML = ov.servers.length ? ov.servers.map(serverCard).join("") :
+      `<div class="card empty">No servers yet. Add your first HAProxy instance to start collecting metrics.</div>`;
+    $$(".server-card").forEach((c) => c.onclick = () => location.hash = `#/server/${c.dataset.id}`);
+    $("#recent").innerHTML = eventsTable(ev, true);
+  };
+  await load().catch((e) => toast(e.message, "err"));
+  every(10000, load, token);
+}
+
+function serverCard(o) {
+  const s = o.server, m = o.summary;
+  let state = ["green", "Healthy"];
+  if (o.service_down_since) state = ["red", "Service down"];
+  else if (o.error) state = ["red", "Stats unreachable"];
+  else if (m && m.servers_down) state = ["amber", `${m.servers_down} server(s) down`];
+  else if (!m) state = ["", "No data"];
+  const flag = (on, label) => `<span class="pill ${on ? "on" : ""}"><span class="dot ${on ? "green" : ""}"></span>${label}</span>`;
+  return `<div class="card server-card" data-id="${s.id}">
+    <div class="top"><div><div class="name">${esc(s.name)}</div>
+      <div class="muted mono">${esc(s.docker_container ? "docker: " + s.docker_container : s.host)}</div></div>
+      <span class="pill on"><span class="dot ${state[0]}"></span>${esc(state[1])}</span></div>
+    <div class="kpis">
+      <div class="kpi"><div class="v">${m ? fmtNum(m.sessions) : "–"}</div><div class="l">Sessions</div></div>
+      <div class="kpi"><div class="v">${m ? fmtNum(m.req_rate) : "–"}</div><div class="l">Req/s</div></div>
+      <div class="kpi"><div class="v">${m ? `${m.servers_up}/${m.servers_total}` : "–"}</div><div class="l">Servers up</div></div>
+      <div class="kpi"><div class="v">${m ? m.backends : "–"}</div><div class="l">Backends</div></div>
+    </div>
+    ${o.error ? `<div class="error mono" style="margin-top:10px">${esc(o.error)}</div>` : ""}
+    <div class="flags">${flag(s.metrics_enabled, "Metrics")}${flag(s.checker_enabled, "Checker")}${flag(s.autostart_enabled, "Auto start")}</div>
+  </div>`;
+}
+
+// -------------------------------------------------------------- servers ----
+async function pageServers(_, token) {
+  view.innerHTML = `<div class="page-head"><div><h1>Servers</h1><div class="muted">HAProxy instances managed by VibeProxyUI</div></div>
+    <button class="btn primary" id="add">+ Add server</button></div><div class="card table-wrap" id="list"></div>`;
+  $("#add").onclick = () => serverForm();
+  const servers = await api("/api/servers");
+  if (token !== routeToken) return;
+  $("#list").innerHTML = servers.length ? `<table><thead><tr><th>Name</th><th>Managed as</th><th>Stats source</th><th>Metrics</th><th>Checker</th><th>Auto start</th><th></th></tr></thead><tbody>
+    ${servers.map((s) => `<tr><td><a href="#/server/${s.id}">${esc(s.name)}</a></td>
+      <td class="mono">${esc(s.docker_container ? "docker: " + s.docker_container : (s.host === "local" ? "local: " : "ssh: ") + (s.host === "local" ? s.service_name : `${s.ssh_user}@${s.host}`))}</td>
+      <td class="mono">${esc(s.stats_url || "–")}</td>
+      <td>${s.metrics_enabled ? "✓" : "–"}</td><td>${s.checker_enabled ? "✓" : "–"}</td><td>${s.autostart_enabled ? "✓" : "–"}</td>
+      <td class="num"><button class="btn small" data-test="${s.id}">Test</button> <button class="btn small" data-edit="${s.id}">Edit</button></td></tr>`).join("")}
+    </tbody></table>` : `<div class="empty">No servers yet.</div>`;
+  $$("[data-edit]").forEach((b) => b.onclick = () => serverForm(servers.find((s) => s.id == b.dataset.edit)));
+  $$("[data-test]").forEach((b) => b.onclick = () => busy(b, () => testServer(b.dataset.test)));
+}
+
+async function testServer(id) {
+  const r = await api(`/api/servers/${id}/test`, { method: "POST" });
+  const svc = r.service, st = r.stats;
+  toast(`Service check: ${svc.ok ? "OK" : "failed"} — ${(svc.stdout || svc.stderr || "").trim().slice(0, 160)}\n` +
+        `Stats: ${st.ok ? `OK (${st.rows} rows)` : st.error}`, svc.ok && st.ok ? "ok" : "err");
+}
+
+function serverForm(s) {
+  const isNew = !s;
+  s = s || { host: "local", ssh_port: 22, ssh_user: "root", service_name: "haproxy", docker_container: "",
+    config_path: "/usr/local/etc/haproxy/haproxy.cfg", metrics_enabled: 1, checker_enabled: 1, autostart_enabled: 0 };
+  const inp = (name, label, opts = {}) => `<label class="${opts.full ? "full" : ""}">${label}
+    <input name="${name}" type="${opts.type || "text"}" value="${opts.secret ? "" : esc(s[name] ?? "")}" placeholder="${esc(opts.ph || "")}">
+    ${opts.hint ? `<span class="hint">${opts.hint}</span>` : ""}</label>`;
+  const chk = (name, label) => `<label class="check"><input type="checkbox" name="${name}" ${s[name] ? "checked" : ""}>${label}</label>`;
+  openModal(`<h2>${isNew ? "Add server" : "Edit " + esc(s.name)}</h2>
+  <form id="srv-form" class="grid" style="gap:14px">
+    <div class="form-grid">
+      ${inp("name", "Name", { ph: "edge-lb-1" })}
+      ${inp("host", "Host", { ph: "local or 10.0.0.5", hint: "<b>local</b> = commands run inside the VibeProxyUI container/machine; anything else = SSH" })}
+    </div>
+    <fieldset><legend>How HAProxy runs</legend><div class="form-grid">
+      ${inp("docker_container", "Docker container", { ph: "haproxy", hint: "Set this for the official haproxy image. Leave blank for systemd." })}
+      ${inp("service_name", "systemd service", { ph: "haproxy" })}
+      ${inp("config_path", "Config path", { full: true, hint: "Docker: the path inside both containers (shared volume)" })}
+    </div></fieldset>
+    <fieldset><legend>Stats source (metrics + checker)</legend><div class="form-grid">
+      ${inp("stats_url", "Stats URL or runtime socket", { full: true, ph: "http://haproxy:8404/stats   or   socket:haproxy:9999   or   socket:/run/haproxy/admin.sock", hint: "A <b>socket:</b> source also enables drain / maintenance buttons." })}
+      ${inp("stats_user", "Stats user")}
+      ${inp("stats_password", "Stats password", { type: "password", secret: true, ph: s.has_stats_password ? "•••••• (unchanged)" : "" })}
+    </div></fieldset>
+    <fieldset><legend>SSH (remote hosts only)</legend><div class="form-grid">
+      ${inp("ssh_user", "User")}${inp("ssh_port", "Port", { type: "number" })}
+      ${inp("ssh_key_path", "Private key path", { ph: "/keys/id_ed25519" })}
+      ${inp("ssh_password", "Password", { type: "password", secret: true, ph: s.has_ssh_password ? "•••••• (unchanged)" : "" })}
+      <div class="full">${chk("use_sudo", "Run commands with sudo -n")}</div>
+    </div></fieldset>
+    <fieldset><legend>Services</legend><div class="row" style="gap:22px">
+      ${chk("metrics_enabled", "Collect metrics")}${chk("checker_enabled", "Backend checker + alerts")}${chk("autostart_enabled", "Auto start if down")}
+    </div></fieldset>
+    <details><summary class="muted" style="cursor:pointer">Custom commands (optional overrides)</summary>
+      <div class="form-grid" style="margin-top:12px">
+        ${["status", "start", "stop", "restart", "reload", "validate"].map((a) => inp(`${a}_cmd`, a, { ph: "default" })).join("")}
+        <div class="hint full">Use <span class="mono">{config}</span> for the config path. A status command must exit 0 when HAProxy is running.</div>
+      </div></details>
+  </form>
+  <div class="modal-actions">${isNew ? "" : `<button class="btn danger" id="del" style="margin-right:auto">Delete</button>`}
+    <button class="btn" id="cancel">Cancel</button><button class="btn primary" id="save">${isNew ? "Add server" : "Save"}</button></div>`);
+  $("#cancel").onclick = closeModal;
+  if (!isNew) $("#del").onclick = async () => {
+    if (!confirm(`Delete ${s.name}? Its metrics history is removed too.`)) return;
+    await api(`/api/servers/${s.id}`, { method: "DELETE" }); closeModal(); toast("Server deleted"); location.hash = "#/servers"; route();
+  };
+  $("#save").onclick = (e) => busy(e.target, async () => {
+    const body = {};
+    $$("#srv-form input").forEach((i) => body[i.name] = i.type === "checkbox" ? i.checked : i.value);
+    const saved = await api(isNew ? "/api/servers" : `/api/servers/${s.id}`, { method: isNew ? "POST" : "PUT", body });
+    closeModal(); toast(isNew ? "Server added" : "Saved", "ok");
+    if (isNew) location.hash = `#/server/${saved.id}`; else route();
+  });
+}
+
+function openModal(html) { $("#modal-box").innerHTML = html; $("#modal").classList.remove("hidden"); }
+function closeModal() { $("#modal").classList.add("hidden"); $("#modal-box").innerHTML = ""; }
+$("#modal").addEventListener("mousedown", (e) => { if (e.target.id === "modal") closeModal(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+
+// --------------------------------------------------------- server detail ----
+async function pageServer(parts, token) {
+  const id = parts[0], tab = parts[1] || "stats";
+  let s;
+  try { s = (await api("/api/servers")).find((x) => x.id == id); } catch (e) { return toast(e.message, "err"); }
+  if (!s) { view.innerHTML = `<div class="empty">Server not found.</div>`; return; }
+  const tabs = { stats: "Live stats", metrics: "Metrics", config: "Config", events: "Events" };
+  view.innerHTML = `<div class="page-head"><div><h1>${esc(s.name)}</h1>
+      <div class="muted mono">${esc(s.docker_container ? "docker container " + s.docker_container : s.host === "local" ? "local " + s.service_name : s.ssh_user + "@" + s.host)} · ${esc(s.config_path)}</div></div>
+    <div class="row"><span id="svc-state" class="pill"><span class="dot"></span>checking…</span>
+      ${["reload", "restart", "start", "stop"].map((a) => `<button class="btn small ${a === "stop" ? "danger" : ""}" data-act="${a}">${a[0].toUpperCase() + a.slice(1)}</button>`).join("")}
+      <button class="btn small" id="edit">Edit</button></div></div>
+    <div class="tabs">${Object.entries(tabs).map(([k, v]) => `<a href="#/server/${id}/${k}" class="${k === tab ? "active" : ""}">${v}</a>`).join("")}</div>
+    <div id="tab"></div>`;
+  $("#edit").onclick = () => serverForm(s);
+  const checkSvc = async () => {
+    try {
+      const r = await api(`/api/servers/${id}/action/status`, { method: "POST" });
+      const out = (r.stdout || "").trim(); const up = r.ok && !["inactive", "failed", "exited", "dead", "created", "false"].includes(out);
+      $("#svc-state").innerHTML = `<span class="dot ${up ? "green" : "red"}"></span>${esc(up ? "running" : (out || "not running"))}`;
+      $("#svc-state").title = r.stderr || r.command;
+    } catch { /* ignore */ }
+  };
+  checkSvc();
+  $$("[data-act]").forEach((b) => b.onclick = () => {
+    const a = b.dataset.act;
+    if ((a === "stop" || a === "restart") && !confirm(`${a} HAProxy on ${s.name}?` + (a === "stop" && s.autostart_enabled ? "\n\nAuto start is on for this server and will start it again." : ""))) return;
+    busy(b, async () => {
+      const r = await api(`/api/servers/${id}/action/${a}`, { method: "POST" });
+      toast(r.ok ? `${a}: OK` : `${a} failed: ${(r.stderr || r.stdout).trim()}`, r.ok ? "ok" : "err");
+      setTimeout(checkSvc, 1500);
+    });
+  });
+  ({ stats: tabStats, metrics: tabMetrics, config: tabConfig, events: tabEvents })[tab](s, token);
+}
+
+async function tabStats(s, token) {
+  $("#tab").innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:12px"><div id="sum" class="row"></div>
+    <span class="muted" id="upd"></span></div><div class="card table-wrap" id="tbl"></div>`;
+  const load = async (refresh) => {
+    const d = await api(`/api/servers/${s.id}/stats${refresh ? "?refresh=1" : ""}`);
+    if (token !== routeToken) return;
+    $("#upd").textContent = d.ts ? `updated ${ago(d.ts)}` : "";
+    if (d.error) { $("#tbl").innerHTML = `<div class="error mono">${esc(d.error)}</div>`; return; }
+    const m = d.summary || {};
+    $("#sum").innerHTML = [["Frontends", m.frontends], ["Backends", m.backends], ["Servers up", `${m.servers_up}/${m.servers_total}`],
+      ["Down", m.servers_down], ["Maint/Drain", m.servers_maint], ["Sessions", m.sessions], ["Req/s", m.req_rate]]
+      .map(([l, v]) => `<div class="kpi"><div class="v">${esc(v ?? "–")}</div><div class="l">${l}</div></div>`).join("");
+    const byProxy = {};
+    d.rows.forEach((r) => (byProxy[r.proxy] ||= []).push(r));
+    const rt = d.runtime_enabled;
+    let html = `<table><thead><tr><th>Name</th><th>Status</th><th>Check</th><th class="num">Weight</th><th class="num">Sessions</th><th class="num">Max</th>
+      <th class="num">Total</th><th class="num">Req/s</th><th class="num">In</th><th class="num">Out</th><th class="num">5xx</th><th class="num">Errors</th>
+      <th>Last change</th>${rt ? "<th></th>" : ""}</tr></thead><tbody>`;
+    for (const [px, rows] of Object.entries(byProxy)) {
+      rows.sort((a, b) => (a.svname === "FRONTEND" ? -1 : a.svname === "BACKEND" ? 1 : 0) - (b.svname === "FRONTEND" ? -1 : b.svname === "BACKEND" ? 1 : 0));
+      html += `<tr class="group"><td colspan="${rt ? 14 : 13}">${esc(px)}</td></tr>`;
+      for (const r of rows) {
+        const w = statusWord(r.status), isSrv = !["FRONTEND", "BACKEND"].includes(r.svname);
+        html += `<tr><td>${isSrv ? "&nbsp;&nbsp;" : ""}${esc(r.svname)}</td><td><span class="badge ${w}">${esc(r.status)}</span></td>
+          <td class="muted">${esc(r.check_status)}</td><td class="num">${r.weight ?? ""}</td><td class="num">${fmtNum(r.scur)}</td><td class="num">${fmtNum(r.smax)}</td>
+          <td class="num">${fmtNum(r.stot)}</td><td class="num">${r.req_rate ?? ""}</td><td class="num">${fmtBytes(r.bin)}</td><td class="num">${fmtBytes(r.bout)}</td>
+          <td class="num">${fmtNum(r.hrsp_5xx)}</td><td class="num">${fmtNum((r.econ || 0) + (r.eresp || 0))}</td>
+          <td class="muted">${r.changed_at ? ago(r.changed_at) : ""}</td>
+          ${rt ? `<td class="num">${isSrv ? ["ready", "drain", "maint"].map((st) => `<button class="btn small" data-rt="${st}" data-px="${esc(r.proxy)}" data-sv="${esc(r.svname)}">${st}</button>`).join(" ") : ""}</td>` : ""}</tr>`;
+      }
+    }
+    $("#tbl").innerHTML = html + "</tbody></table>";
+    $$("[data-rt]").forEach((b) => b.onclick = () => busy(b, async () => {
+      const r = await api(`/api/servers/${s.id}/runtime`, { method: "POST", body: { proxy: b.dataset.px, svname: b.dataset.sv, state: b.dataset.rt } });
+      toast(r.ok ? `${b.dataset.px}/${b.dataset.sv} → ${b.dataset.rt}` : (r.stdout || r.stderr), r.ok ? "ok" : "err");
+      load(true);
+    }));
+  };
+  await load(false).catch((e) => toast(e.message, "err"));
+  every(10000, () => load(false), token);
+}
+
+// --------------------------------------------------------------- charts ----
+const COLORS = ["#3b82f6", "#22c55e", "#f59e0b", "#ef4444", "#a78bfa", "#22d3ee"];
+
+function lineChart(t, series, fmt = fmtNum) {
+  const W = 600, H = 170, L = 46, R = 8, T = 8, B = 22;
+  if (!t.length) return `<svg class="chart" viewBox="0 0 ${W} ${H}"><text x="${W / 2}" y="${H / 2}" text-anchor="middle">No data yet</text></svg>`;
+  const t0 = t[0], t1 = t[t.length - 1] || t0 + 1;
+  const max = Math.max(1e-9, ...series.flatMap((s) => s.data)) * 1.1;
+  const x = (v) => L + ((v - t0) / Math.max(1, t1 - t0)) * (W - L - R);
+  const y = (v) => T + (1 - v / max) * (H - T - B);
+  let g = "";
+  for (let i = 0; i <= 3; i++) {
+    const v = (max / 3) * i, yy = y(v);
+    g += `<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" stroke="#263243"/><text x="${L - 6}" y="${yy + 3}" text-anchor="end">${esc(fmt(v))}</text>`;
+  }
+  const span = t1 - t0;
+  for (let i = 0; i <= 4; i++) {
+    const tv = t0 + (span * i) / 4, d = new Date(tv * 1000);
+    const lbl = span > 86400 * 2 ? `${d.getMonth() + 1}/${d.getDate()}` : d.toTimeString().slice(0, 5);
+    g += `<text x="${x(tv)}" y="${H - 6}" text-anchor="${i === 0 ? "start" : i === 4 ? "end" : "middle"}">${lbl}</text>`;
+  }
+  const paths = series.map((s, i) => {
+    const pts = s.data.map((v, j) => `${x(t[j]).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+    const c = s.color || COLORS[i];
+    return `<polyline points="${x(t0)},${y(0)} ${pts} ${x(t1)},${y(0)}" fill="${c}" fill-opacity=".08" stroke="none"/>` +
+           `<polyline points="${pts}" fill="none" stroke="${c}" stroke-width="1.8" stroke-linejoin="round"/>`;
+  }).join("");
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${g}${paths}</svg>`;
+}
+
+async function tabMetrics(s, token) {
+  const ranges = { 900: "15 min", 3600: "1 hour", 21600: "6 hours", 86400: "24 hours", 604800: "7 days" };
+  const st = tabMetrics.state ||= { range: 3600, proxy: "" };
+  $("#tab").innerHTML = `<div class="row" style="margin-bottom:14px">
+      <select id="range">${Object.entries(ranges).map(([k, v]) => `<option value="${k}" ${k == st.range ? "selected" : ""}>${v}</option>`).join("")}</select>
+      <select id="proxy"><option value="">All frontends</option></select>
+      <span class="muted" id="bucket"></span></div><div class="grid charts" id="charts"></div>`;
+  const load = async () => {
+    const d = await api(`/api/servers/${s.id}/metrics?range=${st.range}&proxy=${encodeURIComponent(st.proxy)}`);
+    if (token !== routeToken) return;
+    const sel = $("#proxy");
+    sel.innerHTML = `<option value="">All frontends</option>` + d.proxies.map((p) => `<option ${p === st.proxy ? "selected" : ""}>${esc(p)}</option>`).join("");
+    $("#bucket").textContent = `${d.t.length} points · ${d.bucket}s resolution`;
+    const last = (a) => a.length ? a[a.length - 1] : 0;
+    const charts = [
+      ["Current sessions", [{ name: "sessions", data: d.sessions }], fmtNum, fmtNum(last(d.sessions))],
+      ["Requests / connections per second", [{ name: "req/s", data: d.req_rate }, { name: "conn/s", data: d.conn_rate }], fmtNum, `${fmtNum(last(d.req_rate))} req/s`],
+      ["Traffic", [{ name: "in", data: d.in_bps }, { name: "out", data: d.out_bps }], fmtBits, `${fmtBits(last(d.in_bps))} in · ${fmtBits(last(d.out_bps))} out`],
+      ["HTTP responses / s", [{ name: "2xx", data: d.rsp_2xx, color: COLORS[1] }, { name: "4xx", data: d.rsp_4xx, color: COLORS[2] }, { name: "5xx", data: d.rsp_5xx, color: COLORS[3] }], fmtNum, `${fmtNum(last(d.rsp_5xx))} 5xx/s`],
+      ["Errors / s (connection + response)", [{ name: "errors", data: d.errors, color: COLORS[3] }], fmtNum, fmtNum(last(d.errors))],
+      ["Avg response time (ms)", [{ name: "ms", data: d.rtime, color: COLORS[4] }], fmtNum, `${fmtNum(last(d.rtime))} ms`],
+    ];
+    $("#charts").innerHTML = charts.map(([title, series, fmt, cur]) => `<div class="card chart-card"><h2>${title}<span class="cur">${esc(cur)}</span></h2>
+      ${lineChart(d.t, series, fmt)}${series.length > 1 ? `<div class="legend">${series.map((x, i) => `<span><i style="background:${x.color || COLORS[i]}"></i>${x.name}</span>`).join("")}</div>` : ""}</div>`).join("");
+  };
+  $("#range").onchange = (e) => { st.range = +e.target.value; load(); };
+  $("#proxy").onchange = (e) => { st.proxy = e.target.value; load(); };
+  await load().catch((e) => toast(e.message, "err"));
+  every(15000, load, token);
+}
+
+async function tabConfig(s) {
+  $("#tab").innerHTML = `<div class="grid" style="grid-template-columns: 1fr 280px; align-items:start">
+    <div><textarea id="cfg" class="code" spellcheck="false">Loading…</textarea>
+      <div class="row" style="margin-top:10px">
+        <button class="btn" data-mode="validate">Validate</button>
+        <button class="btn" data-mode="save">Save</button>
+        <button class="btn primary" data-mode="save_reload">Save &amp; reload</button>
+        <button class="btn" data-mode="save_restart">Save &amp; restart</button>
+        <button class="btn ghost" id="reload-cfg">Discard changes</button></div>
+      <div id="steps"></div></div>
+    <div class="card"><h2>Backups</h2><div class="hint" style="margin-bottom:8px">A backup is made each time you save. Click one to load it into the editor.</div><div id="backups" class="mono"></div></div></div>`;
+  const loadCfg = async () => {
+    try { $("#cfg").value = (await api(`/api/servers/${s.id}/config`)).content; } catch (e) { $("#cfg").value = ""; toast(e.message, "err"); }
+  };
+  const loadBackups = async () => {
+    const b = (await api(`/api/servers/${s.id}/config/backups`)).backups;
+    $("#backups").innerHTML = b.length ? b.map((p) => `<div><a href="#" data-bak="${esc(p)}">${esc(p.split("/").pop())}</a></div>`).join("") : `<span class="muted">None yet</span>`;
+    $$("[data-bak]").forEach((a) => a.onclick = async (e) => {
+      e.preventDefault();
+      $("#cfg").value = (await api(`/api/servers/${s.id}/config/backup?path=${encodeURIComponent(a.dataset.bak)}`)).content;
+      toast("Backup loaded into the editor. Save to restore it.");
+    });
+  };
+  $("#cfg").addEventListener("keydown", (e) => {
+    if (e.key === "Tab") { e.preventDefault(); const t = e.target, p = t.selectionStart; t.setRangeText("    ", p, t.selectionEnd, "end"); }
+  });
+  $("#reload-cfg").onclick = loadCfg;
+  $$("[data-mode]").forEach((b) => b.onclick = () => busy(b, async () => {
+    const mode = b.dataset.mode;
+    const r = await api(`/api/servers/${s.id}/config`, { method: "POST", body: { content: $("#cfg").value, mode } });
+    $("#steps").innerHTML = r.steps.map((st) => `<div style="margin-top:12px"><b>${esc(st.step)}</b> <span class="${st.ok ? "" : "lvl-critical"}">${st.ok ? "ok" : "failed"}</span>
+      ${st.command ? `<span class="muted mono"> $ ${esc(st.command)}</span>` : ""}${st.backup ? `<span class="muted mono"> backup: ${esc(st.backup)}</span>` : ""}
+      ${(st.stdout || st.stderr).trim() ? `<pre class="out">${esc((st.stdout + "\n" + st.stderr).trim())}</pre>` : ""}</div>`).join("");
+    toast(r.ok ? (mode === "validate" ? "Configuration is valid" : "Configuration applied") : "Failed — see details below", r.ok ? "ok" : "err");
+    if (r.ok && mode !== "validate") loadBackups();
+  }));
+  await Promise.all([loadCfg(), loadBackups().catch(() => {})]);
+}
+
+async function tabEvents(s, token) {
+  $("#tab").innerHTML = `<div class="card" id="ev"></div>`;
+  const load = async () => { const ev = await api(`/api/events?server_id=${s.id}&limit=300`); if (token === routeToken) $("#ev").innerHTML = eventsTable(ev, false); };
+  await load(); every(15000, load, token);
+}
+
+// --------------------------------------------------------- certificates ----
+async function pageCerts(_, token) {
+  view.innerHTML = `<div class="page-head"><div><h1>Certificates</h1><div class="muted">Let's Encrypt and other ACME CAs · issued with certbot, deployed to HAProxy, renewed automatically</div></div>
+    <button class="btn primary" id="add">+ New certificate</button></div><div class="card table-wrap" id="list"></div><div id="out"></div>`;
+  const load = async () => {
+    const d = await api("/api/certificates");
+    if (token !== routeToken) return;
+    $("#add").onclick = () => certForm(null, d);
+    $("#list").innerHTML = d.certificates.length ? `<table><thead><tr><th>Name</th><th>Domains</th><th>Server</th><th>CA / challenge</th><th>Status</th><th>Expires</th><th>Auto renew</th><th></th></tr></thead><tbody>
+      ${d.certificates.map((c) => {
+        const cls = c.status === "valid" ? (c.days_left < 14 ? "amber" : "green") : c.status === "error" ? "red" : c.status === "running" ? "amber" : "";
+        return `<tr><td><b>${esc(c.name)}</b></td><td class="mono">${c.domains.map(esc).join("<br>")}</td><td>${esc(c.server_name || "–")}</td>
+          <td class="muted">${esc(c.acme_server.startsWith("https://") ? new URL(c.acme_server).host : c.acme_server)}<br>${c.challenge === "http" ? "HTTP-01" : "DNS-01 Cloudflare"}</td>
+          <td><span class="pill on" title="${esc(c.last_error)}"><span class="dot ${cls}"></span>${esc(c.status)}</span></td>
+          <td>${c.expires_at ? `${esc(new Date(c.expires_at * 1000).toLocaleDateString())}<div class="muted">${c.days_left} days</div>` : "–"}</td>
+          <td>${c.auto_renew ? "✓" : "–"}</td>
+          <td class="num" style="white-space:nowrap"><button class="btn small primary" data-issue="${c.id}">${c.expires_at ? "Renew now" : "Issue"}</button>
+            <button class="btn small" data-deploy="${c.id}" ${c.expires_at ? "" : "disabled"}>Deploy</button>
+            <button class="btn small" data-cedit="${c.id}">Edit</button></td></tr>`;
+      }).join("")}</tbody></table>` : `<div class="empty">No certificates yet.<br><br>HTTP-01 needs your domain's DNS pointing at this HAProxy on port 80, with
+        <span class="mono">/.well-known/acme-challenge/</span> forwarded to VibeProxyUI (the bundled haproxy.cfg does this).</div>`;
+    $$("[data-cedit]").forEach((b) => b.onclick = () => certForm(d.certificates.find((c) => c.id == b.dataset.cedit), d));
+    $$("[data-issue]").forEach((b) => b.onclick = () => busy(b, async () => {
+      const c = d.certificates.find((x) => x.id == b.dataset.issue);
+      $("#out").innerHTML = `<div class="card" style="margin-top:16px"><h2>certbot</h2><div class="muted">Talking to the ACME server… this can take a minute.</div></div>`;
+      const r = await api(`/api/certificates/${c.id}/issue${c.expires_at ? "?force=1" : ""}`, { method: "POST" });
+      $("#out").innerHTML = `<div class="card" style="margin-top:16px"><h2>certbot <span class="${r.ok ? "" : "lvl-critical"}">${r.ok ? "succeeded" : "failed"}</span></h2><pre class="out" style="max-height:420px">${esc(r.output)}</pre></div>`;
+      toast(r.ok ? "Certificate issued and deployed" : "certbot failed — see output", r.ok ? "ok" : "err"); load();
+    }));
+    $$("[data-deploy]").forEach((b) => b.onclick = () => busy(b, async () => {
+      const r = await api(`/api/certificates/${b.dataset.deploy}/deploy`, { method: "POST" });
+      toast(r.output, r.ok ? "ok" : "err"); load();
+    }));
+  };
+  await load().catch((e) => toast(e.message, "err"));
+  every(15000, load, token);
+}
+
+async function certForm(c, d) {
+  const isNew = !c;
+  const servers = await api("/api/servers");
+  if (!servers.length) return toast("Add a server first", "err");
+  c = c || { name: "", domains: [], email: d.default_email, server_id: servers[0].id, challenge: "http", acme_server: "letsencrypt", key_type: "ecdsa", auto_renew: 1, cert_dir: "", eab_kid: "" };
+  const known = Object.keys(d.acme_servers), custom = !known.includes(c.acme_server);
+  openModal(`<h2>${isNew ? "New certificate" : "Edit " + esc(c.name)}</h2>
+  <form id="cert-form" class="grid" style="gap:14px"><div class="form-grid">
+    <label>Name<input name="name" value="${esc(c.name)}" placeholder="example-com" ${isNew ? "" : "disabled"}><span class="hint">Becomes <span class="mono">&lt;name&gt;.pem</span> in HAProxy's cert folder</span></label>
+    <label>Deploy to<select name="server_id">${servers.map((s) => `<option value="${s.id}" ${s.id == c.server_id ? "selected" : ""}>${esc(s.name)}</option>`).join("")}</select></label>
+    <label class="full">Domains (one per line or comma separated)<textarea name="domains" rows="3" placeholder="example.com&#10;www.example.com">${esc(c.domains.join("\n"))}</textarea></label>
+    <label>Account email<input name="email" type="email" value="${esc(c.email)}" placeholder="you@example.com"><span class="hint">Expiry notices from the CA</span></label>
+    <label>Key type<select name="key_type"><option value="ecdsa" ${c.key_type === "ecdsa" ? "selected" : ""}>ECDSA P-256 (recommended)</option><option value="rsa" ${c.key_type === "rsa" ? "selected" : ""}>RSA 2048</option></select></label>
+    <label>ACME server<select name="acme_pick">${known.map((k) => `<option value="${k}" ${k === c.acme_server ? "selected" : ""}>${k}</option>`).join("")}<option value="custom" ${custom ? "selected" : ""}>Custom directory URL…</option></select></label>
+    <label id="acme-url-wrap" class="${custom ? "" : "hidden"}">Directory URL<input name="acme_url" value="${custom ? esc(c.acme_server) : ""}" placeholder="https://ca.internal/acme/directory"></label>
+    <label>EAB key ID<input name="eab_kid" value="${esc(c.eab_kid)}" placeholder="ZeroSSL / Google / step-ca"><span class="hint">Only if your CA requires External Account Binding</span></label>
+    <label>EAB HMAC key<input name="eab_hmac_key" type="password" placeholder="${c.has_eab_hmac_key ? "•••••• (unchanged)" : ""}"></label>
+    <label>Challenge<select name="challenge"><option value="http" ${c.challenge === "http" ? "selected" : ""}>HTTP-01 (through HAProxy port 80)</option>
+      <option value="dns-cloudflare" ${c.challenge === "dns-cloudflare" ? "selected" : ""}>DNS-01 via Cloudflare (allows wildcards)</option></select></label>
+    <label id="dns-wrap" class="${c.challenge === "dns-cloudflare" ? "" : "hidden"}">Cloudflare API token<input name="dns_token" type="password" placeholder="${c.has_dns_token ? "•••••• (unchanged)" : "Zone:DNS:Edit token"}"></label>
+    <label class="full">HAProxy cert folder<input name="cert_dir" value="${esc(c.cert_dir)}" placeholder="default: &lt;config folder&gt;/certs"></label>
+    <label class="check full"><input type="checkbox" name="auto_renew" ${c.auto_renew ? "checked" : ""}>Renew automatically</label>
+    ${isNew ? `<label class="check full"><input type="checkbox" name="agree_tos">I accept the selected CA's terms of service / subscriber agreement</label>` : ""}
+  </div></form>
+  <div class="modal-actions">${isNew ? "" : `<button class="btn danger" id="del" style="margin-right:auto">Delete</button>`}
+    <button class="btn" id="cancel">Cancel</button><button class="btn primary" id="save">${isNew ? "Create" : "Save"}</button></div>`);
+  const f = $("#cert-form");
+  f.acme_pick.onchange = () => $("#acme-url-wrap").classList.toggle("hidden", f.acme_pick.value !== "custom");
+  f.challenge.onchange = () => $("#dns-wrap").classList.toggle("hidden", f.challenge.value !== "dns-cloudflare");
+  $("#cancel").onclick = closeModal;
+  if (!isNew) $("#del").onclick = async () => {
+    if (!confirm(`Delete certificate ${c.name} from VibeProxyUI?`)) return;
+    const rm = confirm(`Also delete ${c.name}.pem from HAProxy's cert folder?\n\nOnly do this if no HAProxy bind still needs it.`);
+    await api(`/api/certificates/${c.id}?remove_file=${rm}`, { method: "DELETE" }); closeModal(); toast("Deleted"); route();
+  };
+  $("#save").onclick = (e) => busy(e.target, async () => {
+    const body = {
+      name: f.name.value, server_id: f.server_id.value, domains: f.domains.value, email: f.email.value, key_type: f.key_type.value,
+      acme_server: f.acme_pick.value === "custom" ? f.acme_url.value : f.acme_pick.value, eab_kid: f.eab_kid.value, eab_hmac_key: f.eab_hmac_key.value,
+      challenge: f.challenge.value, dns_token: f.dns_token.value, cert_dir: f.cert_dir.value, auto_renew: f.auto_renew.checked,
+      agree_tos: isNew ? f.agree_tos.checked : true,
+    };
+    await api(isNew ? "/api/certificates" : `/api/certificates/${c.id}`, { method: isNew ? "POST" : "PUT", body });
+    closeModal(); toast(isNew ? "Created — click Issue to request it" : "Saved", "ok"); route();
+  });
+}
+
+// --------------------------------------------------------------- events ----
+function eventsTable(ev, showServer) {
+  if (!ev.length) return `<div class="empty">No events yet.</div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>Time</th>${showServer ? "<th>Server</th>" : ""}<th>Source</th><th>Message</th></tr></thead><tbody>
+    ${ev.map((e) => `<tr><td class="muted" title="${esc(fmtTime(e.ts))}" style="white-space:nowrap">${esc(ago(e.ts))}</td>
+      ${showServer ? `<td>${esc(e.server_name || "–")}</td>` : ""}<td><span class="pill">${esc(e.source)}</span></td>
+      <td class="lvl-${esc(e.level)}">${esc(e.message)}</td></tr>`).join("")}</tbody></table></div>`;
+}
+
+async function pageEvents(_, token) {
+  view.innerHTML = `<div class="page-head"><div><h1>Events</h1><div class="muted">Backend state changes, auto start actions, config changes</div></div>
+    <select id="src"><option value="">All sources</option>${["checker", "autostart", "acme", "action", "config", "system"].map((s) => `<option>${s}</option>`).join("")}</select></div>
+    <div class="card" id="ev"></div>`;
+  const load = async () => { const ev = await api(`/api/events?limit=500&source=${$("#src").value}`); if (token === routeToken) $("#ev").innerHTML = eventsTable(ev, true); };
+  $("#src").onchange = load;
+  await load(); every(15000, load, token);
+}
+
+// ------------------------------------------------------------- settings ----
+async function pageSettings() {
+  const s = await api("/api/settings");
+  const inp = (k, label, opts = {}) => `<label class="${opts.full ? "full" : ""}">${label}<input name="${k}" type="${opts.type || "text"}"
+    value="${opts.secret ? "" : esc(s[k])}" placeholder="${esc(opts.secret && s["has_" + k] ? "•••••• (unchanged)" : opts.ph || "")}">${opts.hint ? `<span class="hint">${opts.hint}</span>` : ""}</label>`;
+  const svc = (k, label) => `<label class="check"><input type="checkbox" name="svc_${k}" ${s["svc_" + k] !== "0" ? "checked" : ""}>${label}</label>`;
+  view.innerHTML = `<div class="page-head"><div><h1>Settings</h1></div><button class="btn primary" id="save">Save settings</button></div>
+  <form id="set-form" class="grid two">
+    <div class="card"><h2>Services</h2><div class="grid" style="gap:12px">
+      <div class="row" style="gap:20px">${svc("metrics", "Metrics collector")}${svc("checker", "Backend checker")}${svc("autostart", "Auto start")}${svc("acme", "Certificate renewal")}</div>
+      <div class="hint">Turn a service off for every server here. Each server also has its own switches.</div>
+      <div class="form-grid">
+        ${inp("metrics_interval", "Metrics interval (s)", { type: "number" })}${inp("metrics_retention_days", "Keep metrics (days)", { type: "number" })}
+        ${inp("checker_interval", "Checker interval (s)", { type: "number" })}${inp("autostart_interval", "Auto start interval (s)", { type: "number" })}
+        ${inp("autostart_max_attempts", "Auto start attempts before giving up", { type: "number" })}${inp("autostart_cooldown", "Wait after giving up (s)", { type: "number" })}
+        ${inp("acme_renew_days", "Renew certificates when fewer days left than", { type: "number" })}${inp("acme_default_email", "Default ACME account email")}
+      </div></div></div>
+    <div class="card"><h2>Alerts</h2><div class="form-grid">
+      ${inp("alert_slack_webhook", "Slack webhook URL", { full: true, ph: "https://hooks.slack.com/services/…" })}
+      ${inp("alert_telegram_token", "Telegram bot token", { secret: true })}${inp("alert_telegram_chat_id", "Telegram chat ID")}
+      ${inp("alert_webhook_url", "Generic webhook (JSON POST)", { full: true, ph: "https://ntfy.sh/your-topic, n8n, Discord-compatible relay…" })}
+      ${inp("alert_smtp_host", "SMTP host")}${inp("alert_smtp_port", "SMTP port", { type: "number" })}
+      ${inp("alert_smtp_user", "SMTP user")}${inp("alert_smtp_password", "SMTP password", { type: "password", secret: true })}
+      ${inp("alert_smtp_from", "From")}${inp("alert_smtp_to", "To")}
+      <div class="full"><button type="button" class="btn" id="test-alert">Send test alert</button></div></div></div>
+    <div class="card"><h2>Prometheus / Grafana</h2>
+      <p class="muted" style="margin-top:0">Scrape <span class="mono">${esc(location.origin)}/metrics</span> from Prometheus, then chart it in Grafana.</p>
+      <div class="form-grid">${inp("prometheus_token", "Bearer token (optional)", { full: true, secret: true, hint: "If set, Prometheus must send <span class='mono'>Authorization: Bearer &lt;token&gt;</span>." })}</div></div>
+    <div class="card"><h2>Change password</h2><div class="form-grid">
+      <label>Current<input type="password" id="pw-cur" autocomplete="current-password"></label>
+      <label>New (8+ characters)<input type="password" id="pw-new" autocomplete="new-password"></label>
+      <div class="full"><button type="button" class="btn" id="pw-save">Change password</button></div></div></div>
+  </form>`;
+  $("#save").onclick = (e) => busy(e.target, async () => {
+    const body = {};
+    $$("#set-form input[name]").forEach((i) => body[i.name] = i.type === "checkbox" ? (i.checked ? "1" : "0") : i.value);
+    await api("/api/settings", { method: "PUT", body }); toast("Settings saved", "ok"); pageSettings(); refreshServices();
+  });
+  $("#test-alert").onclick = (e) => busy(e.target, async () => {
+    const r = await api("/api/alerts/test", { method: "POST" });
+    toast(r.results.length ? r.results.map((x) => `${x.channel}: ${x.ok ? "sent" : "failed — " + x.detail}`).join("\n") : "No alert channels configured (save settings first)",
+      r.results.length && r.results.every((x) => x.ok) ? "ok" : "err");
+  });
+  $("#pw-save").onclick = (e) => busy(e.target, async () => {
+    await api("/api/password", { method: "POST", body: { current: $("#pw-cur").value, new: $("#pw-new").value } });
+    toast("Password changed", "ok"); $("#pw-cur").value = $("#pw-new").value = "";
+  });
+}
+
+boot().catch(() => showLogin());

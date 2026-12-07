@@ -1,0 +1,279 @@
+"""Let's Encrypt / ACME certificates via certbot, deployed as HAProxy PEM bundles.
+
+HTTP-01: HAProxy forwards /.well-known/acme-challenge/ to VibeProxyUI, which serves the
+         files certbot writes into ACME_WEBROOT.
+DNS-01:  Cloudflare API token (needed for wildcard certificates).
+"""
+import datetime
+import hashlib
+import logging
+import os
+import posixpath
+import re
+import shlex
+import subprocess
+import threading
+import time
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+
+from . import alerts, db, remote
+
+log = logging.getLogger("vibeproxyui.certs")
+
+DATA_DIR = os.path.dirname(os.path.abspath(db.DB_PATH))
+LE_DIR = os.environ.get("VIBEPROXYUI_LE_DIR", os.path.join(DATA_DIR, "letsencrypt"))
+ACME_WEBROOT = os.environ.get("VIBEPROXYUI_ACME_WEBROOT", os.path.join(DATA_DIR, "acme-webroot"))
+CERTBOT = os.environ.get("VIBEPROXYUI_CERTBOT", "certbot")
+
+ACME_SERVERS = {
+    "letsencrypt": "https://acme-v02.api.letsencrypt.org/directory",
+    "letsencrypt-staging": "https://acme-staging-v02.api.letsencrypt.org/directory",
+    "zerossl": "https://acme.zerossl.com/v2/DV90",
+    "buypass": "https://api.buypass.com/acme/directory",
+    "google": "https://dv.acme-v02.api.pki.goog/directory",
+}
+
+DOMAIN_RE = re.compile(r"^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$|^[a-z0-9.-]+$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+
+_locks = {}
+
+
+def _lock(cert_id):
+    return _locks.setdefault(cert_id, threading.Lock())
+
+
+def default_cert_dir(server):
+    return posixpath.join(posixpath.dirname(server.get("config_path") or "/usr/local/etc/haproxy/haproxy.cfg"), "certs")
+
+
+def validate_domains(domains):
+    out = []
+    for d in domains:
+        d = d.strip().lower()
+        if not d:
+            continue
+        if not DOMAIN_RE.match(d) or ".." in d:
+            raise ValueError(f"Invalid domain: {d}")
+        out.append(d)
+    if not out:
+        raise ValueError("At least one domain is required")
+    return out
+
+
+# ------------------------------------------------------------- certbot ----
+
+def _certbot_cmd(cert, force=False):
+    domains = [d for d in cert["domains"].split(",") if d]
+    server_url = ACME_SERVERS.get(cert["acme_server"], cert["acme_server"])
+    cmd = [CERTBOT, "certonly", "--non-interactive", "--agree-tos",
+           "--config-dir", LE_DIR, "--work-dir", os.path.join(LE_DIR, "work"),
+           "--logs-dir", os.path.join(LE_DIR, "logs"),
+           "--cert-name", cert["name"], "--server", server_url,
+           "--key-type", cert.get("key_type") or "ecdsa", "--expand"]
+    cmd += ["-m", cert["email"]] if cert.get("email") else ["--register-unsafely-without-email"]
+    cmd += ["--force-renewal"] if force else ["--keep-until-expiring"]
+    if cert.get("eab_kid"):
+        cmd += ["--eab-kid", cert["eab_kid"], "--eab-hmac-key", cert.get("eab_hmac_key") or ""]
+    if cert["challenge"] == "dns-cloudflare":
+        cred = os.path.join(LE_DIR, f"cloudflare-{cert['id']}.ini")
+        os.makedirs(LE_DIR, exist_ok=True)
+        with open(cred, "w") as f:
+            f.write(f"dns_cloudflare_api_token = {cert.get('dns_token') or ''}\n")
+        os.chmod(cred, 0o600)
+        cmd += ["--dns-cloudflare", "--dns-cloudflare-credentials", cred,
+                "--dns-cloudflare-propagation-seconds", "30"]
+    else:
+        os.makedirs(ACME_WEBROOT, exist_ok=True)
+        cmd += ["--webroot", "-w", ACME_WEBROOT]
+    for d in domains:
+        cmd += ["-d", d]
+    return cmd
+
+
+def _redact(cmd):
+    out, skip = [], False
+    for part in cmd:
+        if skip:
+            out.append("***"); skip = False; continue
+        out.append(part)
+        if part in ("--eab-hmac-key",):
+            skip = True
+    return " ".join(shlex.quote(p) for p in out)
+
+
+def _live(cert):
+    base = os.path.join(LE_DIR, "live", cert["name"])
+    return os.path.join(base, "fullchain.pem"), os.path.join(base, "privkey.pem")
+
+
+def cert_info(pem_bytes):
+    c = x509.load_pem_x509_certificate(pem_bytes)
+    try:
+        sans = c.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+    except x509.ExtensionNotFound:
+        sans = []
+    return {
+        "not_after": c.not_valid_after_utc.timestamp(),
+        "not_before": c.not_valid_before_utc.timestamp(),
+        "issuer": c.issuer.rfc4514_string(),
+        "sans": sans,
+        "fingerprint": c.fingerprint(hashes.SHA256()).hex(),
+    }
+
+
+# -------------------------------------------------------------- deploy ----
+
+def deploy(cert, reload=True):
+    """Write fullchain+key as one PEM into the HAProxy cert directory and reload HAProxy."""
+    server = db.one("SELECT * FROM servers WHERE id=?", (cert["server_id"],))
+    if not server:
+        return False, "Target server no longer exists"
+    full, key = _live(cert)
+    if not (os.path.exists(full) and os.path.exists(key)):
+        return False, "No issued certificate on disk yet"
+    with open(full, "rb") as f:
+        chain = f.read()
+    with open(key, "rb") as f:
+        keydata = f.read()
+    bundle = chain.decode().rstrip("\n") + "\n" + keydata.decode()
+    cert_dir = cert.get("cert_dir") or default_cert_dir(server)
+    target = posixpath.join(cert_dir, f"{cert['name']}.pem")
+    r = remote.run(server, f"mkdir -p {shlex.quote(cert_dir)}")
+    if not r.ok:
+        return False, f"mkdir failed: {r.err.strip()}"
+    r = remote.write_file(server, target + ".tmp", bundle)
+    if not r.ok:
+        return False, f"write failed: {r.err.strip()}"
+    tmp_q, target_q = shlex.quote(target + ".tmp"), shlex.quote(target)
+    r = remote.run(server, f"chmod 640 {tmp_q}")
+    ctr = (server.get("docker_container") or "").strip()
+    if ctr:
+        # The official image runs HAProxy as user 'haproxy', which can't read a root-owned 0640 key.
+        own = remote.run(server, f"docker exec -u 0 {shlex.quote(ctr)} chown haproxy:haproxy {tmp_q}")
+        if not own.ok:
+            remote.run(server, f"chmod 644 {tmp_q}")
+    previous = posixpath.join(posixpath.dirname(cert_dir.rstrip("/")), f".{cert['name']}.pem.prev")
+    remote.run(server, f"[ -f {target_q} ] && cp -p {target_q} {shlex.quote(previous)}")
+    r = remote.run(server, f"mv {tmp_q} {target_q}")
+    if not r.ok:
+        return False, f"install failed: {r.err.strip()}"
+    if reload:
+        v = remote.run(server, remote.service_cmd(server, "validate"), 30)
+        if not v.ok:
+            # roll back so the next reload/restart (or a crash + auto start) isn't broken by this file
+            remote.run(server, f"if [ -f {shlex.quote(previous)} ]; then mv {shlex.quote(previous)} {target_q}; else rm -f {target_q}; fi")
+            return False, f"HAProxy rejected the new certificate, rolled back: {(v.err or v.out).strip()[-600:]}"
+    info = cert_info(chain)
+    db.execute("UPDATE certificates SET deployed_fingerprint=?, deployed_at=?, expires_at=? WHERE id=?",
+               (info["fingerprint"], time.time(), info["not_after"], cert["id"]))
+    if reload:
+        r = remote.run(server, remote.service_cmd(server, "reload"), 60)
+        if not r.ok:
+            return False, f"certificate written to {target} but reload failed: {(r.err or r.out).strip()}"
+    return True, f"deployed to {server['name']}:{target}"
+
+
+# --------------------------------------------------------------- issue ----
+
+def issue(cert_id, force=False, user="system"):
+    """Obtain or renew a certificate, then deploy it if it changed. Returns dict with ok + output."""
+    with _lock(cert_id):
+        cert = db.one("SELECT * FROM certificates WHERE id=?", (cert_id,))
+        if not cert:
+            return {"ok": False, "output": "Certificate not found"}
+        db.execute("UPDATE certificates SET status='running', last_attempt=? WHERE id=?", (time.time(), cert_id))
+        cmd = _certbot_cmd(cert, force=force)
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            output = (p.stdout + "\n" + p.stderr).strip()
+            ok = p.returncode == 0
+        except FileNotFoundError:
+            ok, output = False, f"'{CERTBOT}' not found. Run VibeProxyUI from the Docker image or `pip install certbot`."
+        except subprocess.TimeoutExpired:
+            ok, output = False, "certbot timed out after 10 minutes"
+        output = f"$ {_redact(cmd)}\n{output}"
+
+        if not ok:
+            db.execute("UPDATE certificates SET status='error', last_error=? WHERE id=?", (output[-4000:], cert_id))
+            msg = f"Certificate '{cert['name']}' ({cert['domains']}) failed to issue/renew"
+            db.log_event(cert["server_id"], "acme", "critical", msg)
+            alerts.send("critical", "Certificate renewal failed", msg + "\n" + output[-800:])
+            return {"ok": False, "output": output}
+
+        full, _ = _live(cert)
+        with open(full, "rb") as f:
+            info = cert_info(f.read())
+        changed = info["fingerprint"] != (cert.get("deployed_fingerprint") or "")
+        db.execute("UPDATE certificates SET status='valid', last_error='', expires_at=?, issuer=? WHERE id=?",
+                   (info["not_after"], info["issuer"], cert_id))
+        if changed:
+            dok, detail = deploy(cert)
+            output += f"\n\n{'Deployed' if dok else 'Deploy FAILED'}: {detail}"
+            if not dok:
+                db.execute("UPDATE certificates SET status='error', last_error=? WHERE id=?", (detail, cert_id))
+                db.log_event(cert["server_id"], "acme", "critical", f"Certificate '{cert['name']}': {detail}")
+                alerts.send("critical", "Certificate deploy failed", f"{cert['name']}: {detail}")
+                return {"ok": False, "output": output}
+            days = int((info["not_after"] - time.time()) / 86400)
+            msg = f"Certificate '{cert['name']}' ({cert['domains']}) issued by {user}; valid {days} more days; {detail}"
+            db.log_event(cert["server_id"], "acme", "info", msg)
+            alerts.send("recovered", "Certificate renewed", msg)
+        else:
+            output += "\n\nCertificate not due for renewal; nothing to deploy."
+        return {"ok": True, "output": output}
+
+
+def renew_tick():
+    """Daily-ish: let certbot renew anything within 30 days of expiry (certbot decides)."""
+    renew_days = db.setting("acme_renew_days", float)
+    for cert in db.query("SELECT * FROM certificates WHERE auto_renew=1"):
+        due = not cert["expires_at"] or cert["expires_at"] - time.time() < renew_days * 86400
+        # Retry failures at most every 6 hours so we don't hammer the ACME rate limits.
+        if cert["status"] == "error" and cert["last_attempt"] and time.time() - cert["last_attempt"] < 6 * 3600:
+            continue
+        if due:
+            log.info("renewing certificate %s", cert["name"])
+            issue(cert["id"], force=bool(cert["expires_at"]), user="auto-renew")
+
+
+# ---------------------------------------------------- fallback cert ----
+
+def ensure_default_cert(cert_dir):
+    """HAProxy refuses `bind ... ssl crt <dir>` with an empty dir: keep a self-signed fallback there."""
+    if not cert_dir:
+        return
+    os.makedirs(cert_dir, exist_ok=True)
+    if any(f.endswith(".pem") for f in os.listdir(cert_dir)):
+        return
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "vibeproxyui-default")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    c = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+         .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+         .not_valid_after(now + datetime.timedelta(days=3650))
+         .add_extension(x509.SubjectAlternativeName([x509.DNSName("vibeproxyui-default")]), critical=False)
+         .sign(key, hashes.SHA256()))
+    pem = c.public_bytes(serialization.Encoding.PEM) + key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    # "00-" sorts first, so HAProxy uses it as the default certificate for unknown SNI.
+    path = os.path.join(cert_dir, "00-default.pem")
+    with open(path, "wb") as f:
+        f.write(pem)
+    os.chmod(path, 0o644)
+    log.info("created self-signed fallback certificate %s", path)
+
+
+def challenge_path(token):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,256}", token):
+        return None
+    p = os.path.join(ACME_WEBROOT, ".well-known", "acme-challenge", token)
+    return p if os.path.isfile(p) else None
+
+
+def token_fingerprint(value):
+    return hashlib.sha256(value.encode()).hexdigest()[:12] if value else ""

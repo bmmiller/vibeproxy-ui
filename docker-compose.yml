@@ -1,0 +1,51 @@
+# VibeProxyUI + official HAProxy image (https://hub.docker.com/_/haproxy)
+#   docker compose up -d --build
+#   docker compose logs vibeproxyui     # first run prints the admin password (or set VIBEPROXYUI_ADMIN_PASSWORD)
+#   open http://localhost:8080
+services:
+  vibeproxyui:
+    build: .
+    image: vibeproxyui:latest
+    container_name: vibeproxyui
+    restart: unless-stopped
+    ports:
+      - "8080:8080"                         # web UI. Put it behind HAProxy/VPN or firewall it in production.
+    environment:
+      # VIBEPROXYUI_ADMIN_PASSWORD: change-me     # otherwise a random one is printed in the logs on first run
+      # First run only: register the haproxy container below automatically.
+      VIBEPROXYUI_SEED_NAME: haproxy
+      VIBEPROXYUI_SEED_DOCKER_CONTAINER: haproxy
+      VIBEPROXYUI_SEED_STATS_URL: "socket:haproxy:9999"   # runtime API over the private compose network
+      VIBEPROXYUI_SEED_CONFIG_PATH: /usr/local/etc/haproxy/haproxy.cfg
+      VIBEPROXYUI_SEED_AUTOSTART: "1"
+    volumes:
+      - ./haproxy:/usr/local/etc/haproxy    # same path as in the haproxy container (config + certs/)
+      - /var/run/docker.sock:/var/run/docker.sock   # start/stop/reload/validate the haproxy container
+      - vibeproxyui-data:/data                # database, metrics, ACME account + certificates
+
+  haproxy:
+    image: haproxy:lts
+    container_name: haproxy                 # VibeProxyUI manages it by this name
+    restart: unless-stopped
+    depends_on:
+      vibeproxyui:
+        condition: service_healthy          # VibeProxyUI creates the fallback cert in certs/ before HAProxy needs it
+    ports:
+      - "80:80"                             # HTTP + ACME HTTP-01 challenges
+      - "443:443"
+      - "8404:8404"                         # HAProxy's own stats page (optional)
+    volumes:
+      - ./haproxy:/usr/local/etc/haproxy    # mount the DIRECTORY, not just the file, so config saves work
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=0   # lets the non-root haproxy user bind :80 and :443
+
+  # --- demo backends: delete these and edit haproxy/haproxy.cfg for your real servers ---
+  web1:
+    image: traefik/whoami
+    restart: unless-stopped
+  web2:
+    image: traefik/whoami
+    restart: unless-stopped
+
+volumes:
+  vibeproxyui-data:

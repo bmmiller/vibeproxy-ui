@@ -1,0 +1,21 @@
+FROM python:3.12-slim
+
+# Docker CLI: lets VibeProxyUI start/stop/reload the haproxy container and run `haproxy -c` inside it.
+COPY --from=docker:cli /usr/local/bin/docker /usr/local/bin/docker
+# socat + ssh client: only needed for remote (SSH) HAProxy hosts that use a unix runtime socket.
+RUN apt-get update && apt-get install -y --no-install-recommends socat openssh-client \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY vibeproxyui ./vibeproxyui
+
+ENV VIBEPROXYUI_DB=/data/vibeproxyui.db \
+    VIBEPROXYUI_DEFAULT_CERT_DIR=/usr/local/etc/haproxy/certs \
+    VIBEPROXYUI_PORT=8080 \
+    PYTHONUNBUFFERED=1
+VOLUME /data
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz')" || exit 1
+CMD ["python", "-m", "vibeproxyui"]
