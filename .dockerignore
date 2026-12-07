@@ -3,3 +3,7 @@ data
 haproxy
 **/__pycache__
 *.db
+.git
+.github
+docs
+.env

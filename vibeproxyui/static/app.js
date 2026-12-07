@@ -58,7 +58,11 @@ $("#login-form").addEventListener("submit", async (e) => {
 $("#logout").addEventListener("click", async () => { await api("/api/logout", { method: "POST" }); showLogin(); });
 
 async function boot() {
-  try { const me = await api("/api/me"); $("#whoami").textContent = me.username; } catch { return; }
+  try {
+    const me = await api("/api/me"); $("#whoami").textContent = me.username;
+    $("#version").textContent = me.version === "dev" ? "dev" : "v" + me.version;
+    $("#version").title = me.version === "dev" ? "Built from source" : "GitHub release v" + me.version;
+  } catch { return; }
   $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
   route();
   refreshServices();

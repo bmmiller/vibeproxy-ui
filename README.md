@@ -34,7 +34,7 @@ The certificate was issued by [Pebble](https://github.com/letsencrypt/pebble), L
 
 ```bash
 cp .env.example .env        # set POSTGRES_PASSWORD (required) and VIBEPROXYUI_ADMIN_PASSWORD (optional)
-docker compose up -d --build
+docker compose up -d
 docker compose logs vibeproxyui | grep password     # only if you left VIBEPROXYUI_ADMIN_PASSWORD blank
 ```
 
@@ -52,6 +52,28 @@ The compose file starts:
 
 The containers other than HAProxy share a private network, `vibeproxyui` (`172.30.0.0/24`, bridge `vibeproxyui0`
 on the VM). HAProxy reaches them, and VibeProxyUI reaches HAProxy's runtime API, through its gateway `172.30.0.1`.
+
+### Updates and versions
+
+Every `docker compose up -d` pulls the newest image for each tag in `docker-compose.yml` (`pull_policy: always`) and
+recreates only the containers whose image changed:
+
+| Service | Image | Follows |
+|---|---|---|
+| `postgres` | `postgres:17` | the newest 17.x. A new major version needs `pg_upgrade`, so the major is pinned |
+| `haproxy` | `haproxy:lts` | the current HAProxy LTS branch. Pin `haproxy:3.2` (for example) to stay on one branch |
+| `vibeproxyui` | `ghcr.io/bmmiller/vibeproxyui:${VIBEPROXYUI_TAG:-latest}` | VibeProxyUI's GitHub releases |
+
+VibeProxyUI images are built from GitHub releases. Release `v1.2.3` is published as `1.2.3`, `1.2`, `1` and `latest`,
+so `VIBEPROXYUI_TAG` in `.env` picks how closely you follow: `latest`, `1` (no breaking changes), `1.2`
+(fixes only) or `1.2.3` (exact). Pre-releases (`v1.3.0-rc.1`) get only their own tag. The running version is shown
+next to the logo, in `/healthz` and as `vibeproxyui_build_info` in `/metrics`.
+
+To update: `docker compose up -d`. Recreating the `haproxy` container drops open connections, so do it in a quiet
+period. Restarts by VibeProxyUI (auto start, the Restart button) reuse the current image and never pull.
+
+To run your own changes instead of a release, build from this folder: set `VIBEPROXYUI_PULL_POLICY=build` and
+`VIBEPROXYUI_TAG=dev` in `.env`, then `docker compose up -d --build`.
 
 ### How the containers are wired
 
@@ -239,6 +261,8 @@ address on port 8080. The certificate is copied over SSH.
 |---|---|---|
 | `POSTGRES_PASSWORD` | **required** (in `.env`) | password for the bundled PostgreSQL |
 | `VIBEPROXYUI_ADMIN_PASSWORD` | random, printed once | initial `admin` password |
+| `VIBEPROXYUI_TAG` | `latest` | VibeProxyUI image tag: `latest`, `1`, `1.2` or `1.2.3` |
+| `VIBEPROXYUI_PULL_POLICY` | `always` | `always` pulls the tag on every `docker compose up`; `build` builds from this folder |
 | `VIBEPROXYUI_PORT` | `8080` | web UI port on the VM |
 | `VIBEPROXYUI_BIND` | `0.0.0.0` | VM IP the web UI listens on; set a management IP to keep it off your public-facing IPs |
 | `DATABASE_URL` | | `postgresql://user:pass@host:5432/db`. If unset, the libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` are used (the compose file sets these) |
@@ -257,6 +281,12 @@ Intervals, retention, alert channels and service on/off switches are under **Set
 pip install -r requirements.txt
 DATABASE_URL=postgresql://vibeproxyui:secret@localhost:5432/vibeproxyui python -m vibeproxyui
 ```
+
+## Releasing
+
+Publish a GitHub release with a `vX.Y.Z` tag (Releases → Draft a new release → create the tag). The
+`Release image` workflow builds the image for `linux/amd64`, stamps the version into it and
+pushes the tags to `ghcr.io/bmmiller/vibeproxyui`.
 
 ## License
 

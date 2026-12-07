@@ -20,4 +20,8 @@ ENV VIBEPROXYUI_DATA_DIR=/data \
 VOLUME /data
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --start-interval=2s CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz')" || exit 1
+# The release workflow passes the GitHub release tag (v1.2.3 → 1.2.3). Last, so it doesn't bust the layer cache.
+ARG VERSION=dev
+ENV VIBEPROXYUI_VERSION=$VERSION
+LABEL org.opencontainers.image.source="https://github.com/bmmiller/VibeProxyUI"       org.opencontainers.image.title="VibeProxyUI"       org.opencontainers.image.version="$VERSION"       org.opencontainers.image.licenses="MIT"
 CMD ["python", "-m", "vibeproxyui"]

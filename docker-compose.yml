@@ -1,8 +1,12 @@
 # VibeProxyUI + PostgreSQL + official HAProxy image (https://hub.docker.com/_/haproxy)
 #
 #   cp .env.example .env        # then set POSTGRES_PASSWORD (and optionally VIBEPROXYUI_ADMIN_PASSWORD)
-#   docker compose up -d --build
+#   docker compose up -d
 #   open http://localhost:8080
+#
+# Updates: every `docker compose up -d` pulls the newest image for each tag below (pull_policy: always) and
+# recreates only the containers whose image changed. postgres:17 stays on 17.x and haproxy:lts follows the
+# current HAProxy LTS branch. VibeProxyUI comes from its GitHub releases: pin one with VIBEPROXYUI_TAG.
 #
 # Persistent data: the postgres-data and vibeproxyui-data volumes, and the HAProxy config folder.
 # Swap them for your own volumes or host paths to store data elsewhere (see README → "Where data is stored").
@@ -13,7 +17,8 @@
 # HAProxy reaches them, and they reach HAProxy's runtime API, through that network's gateway 172.30.0.1.
 services:
   postgres:
-    image: postgres:17
+    image: postgres:17                      # major version pinned: a new major needs pg_upgrade, so never use :latest
+    pull_policy: always                     # newest 17.x on every `docker compose up`
     container_name: vibeproxyui-db
     restart: unless-stopped
     environment:
@@ -32,8 +37,10 @@ services:
     # no ports: only VibeProxyUI talks to it, over the compose network
 
   vibeproxyui:
+    # Built from this repo's GitHub releases: release v1.2.3 is tagged 1.2.3, 1.2, 1 and latest.
+    image: ghcr.io/bmmiller/vibeproxyui:${VIBEPROXYUI_TAG:-latest}
+    pull_policy: ${VIBEPROXYUI_PULL_POLICY:-always}   # set to `build` to build from this folder instead
     build: .
-    image: vibeproxyui:latest
     container_name: vibeproxyui
     restart: unless-stopped
     depends_on:
@@ -65,7 +72,8 @@ services:
       - vibeproxyui-data:/data              # ACME account, certbot lineage, challenge files
 
   haproxy:
-    image: haproxy:lts
+    image: haproxy:lts                      # current LTS branch; pin e.g. haproxy:3.2 to stay on one branch
+    pull_policy: always
     container_name: haproxy                 # VibeProxyUI manages it by this name
     restart: unless-stopped
     depends_on:
@@ -79,12 +87,14 @@ services:
   # --- demo backends: delete these and edit haproxy/haproxy.cfg for your real servers ---
   web1:
     image: traefik/whoami
+    pull_policy: always
     restart: unless-stopped
     networks:
       vibeproxyui:
         ipv4_address: 172.30.0.21
   web2:
     image: traefik/whoami
+    pull_policy: always
     restart: unless-stopped
     networks:
       vibeproxyui:

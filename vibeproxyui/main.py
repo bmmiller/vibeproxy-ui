@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from starlette.concurrency import run_in_threadpool
 
-from . import alerts, certs, db, haproxy, live, netinfo, remote, services
+from . import __version__, alerts, certs, db, haproxy, live, netinfo, remote, services
 
 logging.basicConfig(level=os.environ.get("VIBEPROXYUI_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -126,7 +126,7 @@ async def lifespan(app):
     services.stop_all()
 
 
-app = FastAPI(title="VibeProxyUI", lifespan=lifespan)
+app = FastAPI(title="VibeProxyUI", version=__version__, lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
@@ -137,7 +137,7 @@ def index():
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True}
+    return {"ok": True, "version": __version__}
 
 
 @app.post("/api/login")
@@ -161,7 +161,7 @@ def logout(response: Response):
 
 @app.get("/api/me")
 def me(user=Depends(require_user)):
-    return {"username": user}
+    return {"username": user, "version": __version__}
 
 
 @app.post("/api/password")
@@ -718,6 +718,9 @@ def prometheus(request: Request):
     def metric(name, typ, help_):
         lines.append(f"# HELP {name} {help_}")
         lines.append(f"# TYPE {name} {typ}")
+
+    metric("vibeproxyui_build_info", "gauge", "VibeProxyUI version (always 1)")
+    lines.append(f'vibeproxyui_build_info{{version="{_label(__version__)}"}} 1')
 
     servers = {s["id"]: s for s in db.query("SELECT id, name FROM servers")}
     snaps = {sid: services.LATEST.get(sid) for sid in servers}
