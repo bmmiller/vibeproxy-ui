@@ -28,7 +28,7 @@ other machines over SSH (systemd).
 | **Config editor**: validate, save, reload, restore backups<br>![Config editor](docs/screenshots/config-editor.png) | **Certificates**: Let's Encrypt / ACME, issued, deployed and renewed automatically<br>![Certificates](docs/screenshots/certificates.png) |
 | **Events**: backend state changes, auto start, config and certificate history<br>![Events](docs/screenshots/events.png) | |
 
-The screenshots come from the bundled demo stack, with generated traffic and a simulated backend outage.
+The screenshots come from a demo setup, with generated traffic and a simulated backend outage.
 The certificate was issued by [Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's test CA.
 
 ## Quick start (Docker)
@@ -49,7 +49,9 @@ The compose file starts:
 * `haproxy`: `haproxy:lts` on the **VM's own network** (`network_mode: host`), so it can listen on any IP the VM has.
   The bundled config opens ports 80, 443 and 8404 (stats page) on all of them; see [Ports](#ports).
   VibeProxyUI registers it automatically on first run.
-* `web1`, `web2`: demo backends. Delete them and edit `haproxy/haproxy.cfg` to use your real servers.
+
+The bundled `haproxy.cfg` has an empty `app` backend. Add your servers to it in the **Config** tab, or with
+**+ Add server** on the **Live stats** tab.
 
 The containers other than HAProxy share a private network, `vibeproxyui` (`172.30.0.0/24`, bridge `vibeproxyui0`
 on the VM). HAProxy reaches them, and VibeProxyUI reaches HAProxy's runtime API, through its gateway `172.30.0.1`.
@@ -161,8 +163,8 @@ Notes:
 * **Floating IPs (keepalived / VRRP):** the backup node doesn't hold the VIP yet, so set
   `net.ipv4.ip_nonlocal_bind=1` on the VM (in `/etc/sysctl.d/`) so HAProxy can bind it anyway. The Network tab
   reports binds on IPs the VM doesn't have; on a backup node that's expected.
-* **Subnet clash:** if your LAN already uses `172.30.0.0/24`, change the subnet, the three fixed addresses in
-  `docker-compose.yml`, and the matching addresses in `haproxy.cfg` (`stats socket`, `vibeproxyui_acme`, demo servers).
+* **Subnet clash:** if your LAN already uses `172.30.0.0/24`, change the subnet and VibeProxyUI's fixed address
+  (`172.30.0.10`) in `docker-compose.yml`, and the matching addresses in `haproxy.cfg` (`stats socket`, `vibeproxyui_acme`).
 * Backend servers on your LAN need nothing special: HAProxy reaches them through the VM's own routing.
 
 ## Where data is stored

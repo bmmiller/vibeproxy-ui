@@ -84,22 +84,6 @@ services:
     volumes:
       - ${HAPROXY_CONFIG_DIR:-./haproxy}:/usr/local/etc/haproxy   # mount the DIRECTORY, not just the file
 
-  # --- demo backends: delete these and edit haproxy/haproxy.cfg for your real servers ---
-  web1:
-    image: traefik/whoami
-    pull_policy: always
-    restart: unless-stopped
-    networks:
-      vibeproxyui:
-        ipv4_address: 172.30.0.21
-  web2:
-    image: traefik/whoami
-    pull_policy: always
-    restart: unless-stopped
-    networks:
-      vibeproxyui:
-        ipv4_address: 172.30.0.22
-
 networks:
   vibeproxyui:
     driver_opts:
