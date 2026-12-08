@@ -19,7 +19,7 @@ services:
   postgres:
     image: postgres:17                      # major version pinned: a new major needs pg_upgrade, so never use :latest
     pull_policy: always                     # newest 17.x on every `docker compose up`
-    container_name: vibeproxyui-db
+    container_name: 0-vibeproxyui-db
     restart: unless-stopped
     environment:
       POSTGRES_DB: vibeproxyui
@@ -33,15 +33,13 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
-    networks: [vibeproxyui]
+    networks: [vibeproxy-ui]
     # no ports: only VibeProxyUI talks to it, over the compose network
 
-  vibeproxyui:
+  vibeproxy-ui:
     # Built from this repo's GitHub releases: release v1.2.3 is tagged 1.2.3, 1.2, 1 and latest.
-    image: ghcr.io/bmmiller/vibeproxy-ui:${VIBEPROXYUI_TAG:-latest}
-    pull_policy: ${VIBEPROXYUI_PULL_POLICY:-always}   # set to `build` to build from this folder instead
-    build: .
-    container_name: vibeproxyui
+    image: ghcr.io/bmmiller/vibeproxy-ui:latest
+    container_name: 0-vibeproxyui
     restart: unless-stopped
     depends_on:
       postgres:
@@ -49,10 +47,10 @@ services:
     ports:
       - "${VIBEPROXYUI_BIND:-0.0.0.0}:${VIBEPROXYUI_PORT:-8080}:8080"   # web UI. Keep it off the internet.
     networks:
-      vibeproxyui:
+      vibeproxy-ui:
         ipv4_address: 172.30.0.10           # fixed: haproxy.cfg forwards ACME challenges here
     extra_hosts:
-      - "haproxy:172.30.0.1"                # HAProxy runs on the host network; this is the host's side of the bridge
+      - "0-haproxy:172.30.0.1"                # HAProxy runs on the host network; this is the host's side of the bridge
     environment:
       PGHOST: postgres
       PGPORT: "5432"
@@ -62,30 +60,29 @@ services:
       VIBEPROXYUI_ADMIN_PASSWORD: ${VIBEPROXYUI_ADMIN_PASSWORD:-}   # blank = random, printed in the log on first run
       # First run only: register the haproxy container below automatically.
       VIBEPROXYUI_SEED_NAME: haproxy
-      VIBEPROXYUI_SEED_DOCKER_CONTAINER: haproxy
-      VIBEPROXYUI_SEED_STATS_URL: "socket:haproxy:9999"   # runtime API, bound to 172.30.0.1 only
+      VIBEPROXYUI_SEED_DOCKER_CONTAINER: 0-haproxy
+      VIBEPROXYUI_SEED_STATS_URL: "socket:0-haproxy:9999"   # runtime API, bound to 172.30.0.1 only
       VIBEPROXYUI_SEED_CONFIG_PATH: /usr/local/etc/haproxy/haproxy.cfg
       VIBEPROXYUI_SEED_AUTOSTART: "1"
     volumes:
-      - ${HAPROXY_CONFIG_DIR:-./haproxy}:/usr/local/etc/haproxy   # same path as in the haproxy container
+      - haproxy-config:/usr/local/etc/haproxy   # same path as in the haproxy container
       - /var/run/docker.sock:/var/run/docker.sock   # start/stop/reload/validate the haproxy container
       - vibeproxyui-data:/data              # ACME account, certbot lineage, challenge files
 
   haproxy:
     image: haproxy:lts                      # current LTS branch; pin e.g. haproxy:3.2 to stay on one branch
-    pull_policy: always
-    container_name: haproxy                 # VibeProxyUI manages it by this name
+    container_name: 0-haproxy                 # VibeProxyUI manages it by this name
     restart: unless-stopped
     depends_on:
-      vibeproxyui:
+      vibeproxy-ui:
         condition: service_healthy          # VibeProxyUI creates the fallback cert in certs/ before HAProxy needs it
     network_mode: host                      # binds the VM's IPs directly; no `ports:` (see README → "Ports")
     user: root                              # binds :80/:443; workers drop to the haproxy user (haproxy.cfg `user`)
     volumes:
-      - ${HAPROXY_CONFIG_DIR:-./haproxy}:/usr/local/etc/haproxy   # mount the DIRECTORY, not just the file
+      - haproxy-config:/usr/local/etc/haproxy   # mount the DIRECTORY, not just the file
 
 networks:
-  vibeproxyui:
+  vibeproxy-ui:
     driver_opts:
       com.docker.network.bridge.name: vibeproxyui0   # stable interface name on the VM
     ipam:
@@ -94,5 +91,6 @@ networks:
           gateway: 172.30.0.1
 
 volumes:
+  haproxy-config:
   postgres-data:
   vibeproxyui-data:
