@@ -38,7 +38,7 @@ services:
 
   vibeproxyui:
     # Built from this repo's GitHub releases: release v1.2.3 is tagged 1.2.3, 1.2, 1 and latest.
-    image: ghcr.io/bmmiller/vibeproxyui:${VIBEPROXYUI_TAG:-latest}
+    image: ghcr.io/bmmiller/vibeproxy-ui:${VIBEPROXYUI_TAG:-latest}
     pull_policy: ${VIBEPROXYUI_PULL_POLICY:-always}   # set to `build` to build from this folder instead
     build: .
     container_name: vibeproxyui

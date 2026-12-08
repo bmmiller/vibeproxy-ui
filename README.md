@@ -65,7 +65,7 @@ recreates only the containers whose image changed:
 |---|---|---|
 | `postgres` | `postgres:17` | the newest 17.x. A new major version needs `pg_upgrade`, so the major is pinned |
 | `haproxy` | `haproxy:lts` | the current HAProxy LTS branch. Pin `haproxy:3.2` (for example) to stay on one branch |
-| `vibeproxyui` | `ghcr.io/bmmiller/vibeproxyui:${VIBEPROXYUI_TAG:-latest}` | VibeProxyUI's GitHub releases |
+| `vibeproxyui` | `ghcr.io/bmmiller/vibeproxy-ui:${VIBEPROXYUI_TAG:-latest}` | VibeProxyUI's GitHub releases |
 
 VibeProxyUI images are built from GitHub releases. Release `v1.2.3` is published as `1.2.3`, `1.2`, `1` and `latest`,
 so `VIBEPROXYUI_TAG` in `.env` picks how closely you follow: `latest`, `1` (no breaking changes), `1.2`
@@ -292,7 +292,7 @@ DATABASE_URL=postgresql://vibeproxyui:secret@localhost:5432/vibeproxyui python -
 
 Publish a GitHub release with a `vX.Y.Z` tag (Releases → Draft a new release → create the tag). The
 `Release image` workflow builds the image for `linux/amd64`, stamps the version into it and
-pushes the tags to `ghcr.io/bmmiller/vibeproxyui`.
+pushes the tags to `ghcr.io/bmmiller/vibeproxy-ui`.
 
 ## License
 
