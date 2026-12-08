@@ -525,12 +525,12 @@ async def save_config(server_id: int, request: Request, user=Depends(require_use
         w = remote.write_file(s, tmp, content)
         steps.append({"step": "upload", **w.as_dict()})
         if not w.ok:
-            return False, steps
+            return False, steps, old
         v, cmd = _validate_at(s, tmp)
         steps.append({"step": "validate", "command": cmd, **v.as_dict()})
         if not v.ok or mode == "validate":
             remote.run(s, f"rm -f {shlex.quote(tmp)}")
-            return v.ok, steps
+            return v.ok, steps, old
         backup = f"{path}.{time.strftime('%Y%m%d-%H%M%S')}.bak"
         b = remote.run(s, f"cp -p {shlex.quote(path)} {shlex.quote(backup)} 2>/dev/null; mv {shlex.quote(tmp)} {shlex.quote(path)}")
         steps.append({"step": "install", "backup": backup, **b.as_dict()})
