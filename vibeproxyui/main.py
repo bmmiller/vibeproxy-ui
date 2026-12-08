@@ -585,7 +585,20 @@ async def get_sections(server_id: int, user=Depends(require_user)):
     res = await run_in_threadpool(remote.read_file, s, s["config_path"])
     if not res.ok:
         raise HTTPException(502, f"Could not read {s['config_path']}: {res.err.strip()}")
-    return {"path": s["config_path"], **sections.parse(res.out)}
+    parsed = sections.parse(res.out)
+    folders, _ = await run_in_threadpool(certs.scan_installed, s, _crt_paths(parsed))
+    return {"path": s["config_path"], "cert_folders": folders, **parsed}
+
+
+def _crt_paths(parsed):
+    """Every certificate file / folder the config's frontends and shared frontends load."""
+    out = []
+    for fe in parsed["frontends"]:
+        for b in fe["bind"]:
+            out += b.get("crts") or []
+    for sh in parsed["shared"]:
+        out += sh["certificates"]
+    return list(dict.fromkeys(out))
 
 
 @app.post("/api/servers/{server_id}/sections/preview")
@@ -604,8 +617,12 @@ async def preview_section(server_id: int, request: Request, user=Depends(require
     cur = await run_in_threadpool(remote.read_file, s, s["config_path"])
     if not cur.ok:
         raise HTTPException(502, f"Could not read {s['config_path']}: {cur.err.strip()}")
+    certinfo = {}
+    if model and (model.get("cert_acl_cn") or model.get("cert_acl_san")):
+        wanted = _crt_paths(sections.parse(cur.out)) + list(model.get("certificates") or [])
+        _, certinfo = await run_in_threadpool(certs.scan_installed, s, list(dict.fromkeys(wanted)))
     try:
-        content = sections.apply(cur.out, kind, original, model)
+        content = sections.apply(cur.out, kind, original, model, certinfo)
     except live.LiveError as e:
         raise HTTPException(400, str(e))
     if not content.endswith("\n"):

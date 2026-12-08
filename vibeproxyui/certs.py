@@ -297,3 +297,72 @@ def challenge_path(token):
 
 def token_fingerprint(value):
     return hashlib.sha256(value.encode()).hexdigest()[:12] if value else ""
+
+
+# ------------------------------------------------- certificates for the section editor ----
+
+def _cert_summary(pem):
+    """CommonName, SANs and expiry of the first certificate in a PEM bundle (the key in it is ignored)."""
+    m = re.search(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", pem, re.S)
+    if not m:
+        return None
+    try:
+        c = x509.load_pem_x509_certificate(m.group(0).encode())
+    except ValueError:
+        return None
+    cn = c.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    try:
+        san = c.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+    except x509.ExtensionNotFound:
+        san = []
+    return {"cn": str(cn[0].value) if cn else "", "san": list(san),
+            "not_after": c.not_valid_after_utc.timestamp()}
+
+
+def scan_installed(server, crt_paths):
+    """Certificates HAProxy can load, for the section editor's certificate picker.
+
+    crt_paths: the crt files / folders the config already uses. Returns (folders, certinfo):
+    folders [{path, files: [{path, cn, san, not_after}]}] and certinfo {path as haproxy.cfg names it: info}.
+    A folder that isn't readable at the path haproxy.cfg uses but has the same name as VibeProxyUI's
+    certificate folder (the container and this app mount it at different paths) is read from there."""
+    home = default_cert_dir(server).rstrip("/")
+    folders = [home + "/"] + [p for p in crt_paths if p.endswith("/")]
+    files = [p for p in crt_paths if not p.endswith("/")]
+    folders = list(dict.fromkeys(folders))
+
+    def alias(d):
+        d = d.rstrip("/")
+        return home if d != home and posixpath.basename(d) == posixpath.basename(home) else None
+
+    reads = {d.rstrip("/") for d in folders} | {posixpath.dirname(f) for f in files}
+    reads |= {alias(d) for d in reads if alias(d)}
+    globs = " ".join(shlex.quote(d) + "/*.pem" for d in sorted(reads)) + " " + " ".join(shlex.quote(f) for f in files)
+    res = remote.run(server, f'for f in {globs}; do [ -f "$f" ] && {{ echo "==> $f"; cat "$f"; }}; done 2>/dev/null', timeout=30)
+    found = {}
+    for chunk in res.out.split("==> ")[1:]:
+        path, _, pem = chunk.partition("\n")
+        info = _cert_summary(pem)
+        if info:
+            found[path.strip()] = info
+
+    def files_in(d):
+        d = d.rstrip("/")
+        out = {k: v for k, v in found.items() if posixpath.dirname(k) == d}
+        if not out and alias(d):
+            out = {d + "/" + posixpath.basename(k): v for k, v in found.items() if posixpath.dirname(k) == alias(d)}
+        return out
+
+    certinfo, out = {}, []
+    for d in folders:
+        if d == home + "/" and any(alias(x) for x in folders):
+            continue   # haproxy.cfg names this folder by another path, listed below
+        fs = files_in(d)
+        certinfo.update(fs)
+        if d != home + "/" or fs or d in crt_paths:
+            out.append({"path": d, "files": [dict(v, path=k) for k, v in sorted(fs.items())]})
+    for f in files:
+        info = found.get(f) or files_in(posixpath.dirname(f) + "/").get(f)
+        if info:
+            certinfo[f] = info
+    return out, certinfo

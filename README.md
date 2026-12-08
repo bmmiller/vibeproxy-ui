@@ -190,7 +190,7 @@ and remove the `postgres` service.
 A server's **Frontends & backends** tab lists every `frontend` and `backend` in `haproxy.cfg`, each with a form
 modelled on the pfSense HAProxy package:
 
-- **Frontend:** listen addresses (with SSL and the certificate folder), access control lists with presets like
+- **Frontend:** listen addresses, SSL offloading (below), access control lists with presets like
   *Host matches* or *Path starts with*, actions (use backend, redirect, deny, set or delete headers, or any other
   `http-request` / `http-response` rule) with their ACL conditions, default backend, error files and common options.
 - **Backend:** server list (active / backup / disabled, SSL, SSL checks, health check, weight), load balancing
@@ -207,6 +207,28 @@ modelled on the pfSense HAProxy package:
       # end shared-frontend: organizr-LAN
       default_backend app
   ```
+
+**SSL offloading** works per frontend and per shared frontend, as in pfSense: pick a certificate (a single `.pem`
+or a whole folder; the list shows each certificate's name and expiry) and any additional certificates. Every SSL
+listen address of a frontend loads its own certificates plus those of its shared frontends (one `crt` each; a
+file already inside a loaded folder isn't added twice), and HAProxy picks one by SNI. **Add ACL for certificate
+CommonName / Subject Alternative Names** generates an ACL matching the Host header against the certificate's
+names (`*.example.com` matches any subdomain) and adds it to every action of that site, so its rules only apply
+to its own host names:
+
+```
+    # shared-frontend: organizr-LAN
+    # vibeproxyui-certificate-acl: cn san
+    # vibeproxyui-certificate: /usr/local/etc/haproxy/certs/organizr.pem
+    acl aclcrt_organizr-LAN req.hdr(host),field(1,:) -i organizr.example.com
+    acl aclcrt_organizr-LAN req.hdr(host),field(1,:) -i -m end .organizr.example.com
+    use_backend organizr_pool if aclcrt_organizr-LAN organizr
+    # end shared-frontend: organizr-LAN
+```
+
+The `# vibeproxyui-…` comments record the form's choices; the ACL lines are rebuilt from the certificate on every
+save. Per-certificate SNI filters and SSL options (pfSense's crt-list settings) aren't in the form; for those, write a
+crt-list file and add `crt-list <file>` to a listen address's other options.
 
 A form only rewrites the lines whose value changed. Comments, blank lines and directives the form doesn't model
 stay where they are; the form shows those under **Advanced**. Every save shows the diff first and goes through

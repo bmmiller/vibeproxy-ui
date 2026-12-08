@@ -15,7 +15,14 @@ of ACLs and actions inside its primary frontend:
         use_backend organizr_pool if organizr
         # end shared-frontend: organizr
         default_backend app
+
+Certificates are picked per frontend and per shared frontend, as in pfSense's SSL offloading. A frontend's
+SSL binds load its own certificates plus those of its shared frontends (`crt` for each). A shared frontend
+records its certificates as `# vibeproxyui-certificate: <path>` lines in its block. "Add ACL for certificate
+CommonName / Subject Alternative Names" generates `acl aclcrt_<name> …` lines matching the certificate's host
+names (recorded as `# vibeproxyui-certificate-acl: cn san`) and ANDs aclcrt_<name> into that site's actions.
 """
+import posixpath
 import re
 
 from .live import LiveError, SECTION_RE
@@ -27,13 +34,19 @@ SHARED_END = re.compile(r"^#\s*end shared-frontend:\s*(\S+)\s*$")
 
 # Scalar fields: key -> (directive words, value type).
 #   flag = the bare directive, word = one word, rest = rest of the line, optrest = flag with optional arguments
+#   meta = a "# vibeproxyui-…:" comment line that records a form setting HAProxy has no directive for
 _COMMON = {
     "description": (["description"], "rest"),
     "disabled": (["disabled"], "flag"),
     "mode": (["mode"], "word"),
 }
+CERT_ACL_META = "# vibeproxyui-certificate-acl:"
+CERT_META = "# vibeproxyui-certificate:"
+CERT_ACL_PREFIX = "aclcrt_"
+HOST_FETCH = "req.hdr(host),field(1,:)"
 SCALARS = {
     "frontend": dict(_COMMON, **{
+        "cert_acl": ([CERT_ACL_META], "meta"),
         "maxconn": (["maxconn"], "word"),
         "timeout_client": (["timeout", "client"], "word"),
         "timeout_http_request": (["timeout", "http-request"], "word"),
@@ -57,19 +70,19 @@ SCALARS = {
         "timeout_server": (["timeout", "server"], "word"),
         "timeout_check": (["timeout", "check"], "word"),
     }),
-    "shared": {},
+    "shared": {"cert_acl": ([CERT_ACL_META], "meta")},
 }
-LISTS = {"frontend": ["bind", "acl", "action", "errorfile"], "backend": ["acl", "action", "errorfile", "server"],
-         "shared": ["acl", "action"]}
+LISTS = {"frontend": ["bind", "certacl", "acl", "action", "errorfile"], "backend": ["acl", "action", "errorfile", "server"],
+         "shared": ["certificate", "certacl", "acl", "action"]}
 
 # Where a new line goes when its section has none of that kind yet.
 ORDER = {
-    "frontend": ["description", "disabled", "mode", "bind", "maxconn", "timeout_client", "timeout_http_request",
-                 "forwardfor", "httplog", "http_server_close", "errorfile", "acl", "action", "default_backend"],
+    "frontend": ["description", "disabled", "mode", "bind", "cert_acl", "maxconn", "timeout_client", "timeout_http_request",
+                 "forwardfor", "httplog", "http_server_close", "errorfile", "certacl", "acl", "action", "default_backend"],
     "backend": ["description", "disabled", "mode", "balance", "httpchk", "ssl_hello_chk", "log_checks", "forwardfor",
                 "cookie", "stick_table", "stick_on", "retries", "timeout_connect", "timeout_server", "timeout_check",
                 "errorfile", "acl", "action", "default_server", "server"],
-    "shared": ["acl", "action"],
+    "shared": ["cert_acl", "certificate", "certacl", "acl", "action"],
 }
 
 ACTION_HEADS = ("http-request", "http-response")
@@ -143,13 +156,13 @@ def _blocks(lines, start, body_end):
 def _parse_bind(words):
     addr, opts = words[1], words[2:]
     m = re.match(r"^(.*):(\d+(?:-\d+)?)$", addr)
-    item = {"address": m.group(1) if m else addr, "port": m.group(2) if m else "", "ssl": False, "crt": "", "options": ""}
+    item = {"address": m.group(1) if m else addr, "port": m.group(2) if m else "", "ssl": False, "crts": [], "options": ""}
     rest, i = [], 0
     while i < len(opts):
         if opts[i] == "ssl" and not item["ssl"]:
             item["ssl"] = True
-        elif opts[i] == "crt" and not item["crt"] and i + 1 < len(opts):
-            item["crt"] = opts[i + 1]
+        elif opts[i] == "crt" and i + 1 < len(opts):
+            item["crts"].append(opts[i + 1])
             i += 1
         else:
             rest.append(opts[i])
@@ -207,6 +220,11 @@ def _parse_action(kind, words):
 
 def _classify(kind, line):
     """(key, value) for a line the form models, or None for an "other" line."""
+    text = line.strip()
+    if text.startswith(CERT_ACL_META) and kind in ("frontend", "shared"):
+        return "cert_acl", text[len(CERT_ACL_META):].strip()
+    if text.startswith(CERT_META) and kind == "shared" and text[len(CERT_META):].strip():
+        return "certificate", {"path": text[len(CERT_META):].strip()}
     code, _ = _split_comment(line)
     if not code.strip():
         return None
@@ -218,7 +236,8 @@ def _classify(kind, line):
     if kind == "backend" and words[0] == "server" and len(words) >= 3:
         return "server", _parse_server(words)
     if words[0] == "acl" and len(words) >= 3:
-        return "acl", {"name": words[1], "expr": " ".join(words[2:])}
+        key = "certacl" if words[1].startswith(CERT_ACL_PREFIX) and kind != "backend" else "acl"
+        return key, {"name": words[1], "expr": " ".join(words[2:])}
     if words[0] == "errorfile" and len(words) == 3 and kind != "shared":
         return "errorfile", {"code": words[1], "file": words[2]}
     action = _parse_action(kind, words)
@@ -246,7 +265,7 @@ def _classified(kind, lines, positions):
     for i in positions:
         c = _classify(kind, lines[i]) if lines[i].strip() else None
         if c and c[0] in LISTS[kind]:
-            c[1]["comment"] = _split_comment(lines[i])[1]
+            c[1]["comment"] = "" if c[0] == "certificate" else _split_comment(lines[i])[1]   # the whole line is a comment
             cls[i] = c
         elif c and c[0] not in seen:
             seen.add(c[0])
@@ -302,11 +321,14 @@ def parse(cfg):
         model["name"] = name
         if kind == "frontend":
             model["shared"] = [b[0] for b in blocks]
+            model["certificates"] = _own_certs(lines, start, body_end)
+            _form_view(model)
         out[kind + "s"].append(model)
         for bname, desc, a, b in blocks:
             sm = _model_from("shared", lines, range(a + 1, b), indent)
             sm.update(name=bname, description=desc, primary=name)
-            out["shared"].append(sm)
+            sm["certificates"] = [c["path"] for c in sm.pop("certificate", [])]
+            out["shared"].append(_form_view(sm))
     return out
 
 
@@ -329,10 +351,12 @@ def _render_item(key, item):
         words = ["bind", f"{addr}:{port}" if port else addr]
         if item.get("ssl"):
             words.append("ssl")
-        if _s(item.get("crt")):
-            words += ["crt", _s(item["crt"])]
+        for crt in item.get("crts") or []:
+            words += ["crt", _s(crt)]
         words.append(_s(item.get("options")))
-    elif key == "acl":
+    elif key == "certificate":
+        return f"{CERT_META} {_s(item.get('path'))}"
+    elif key in ("acl", "certacl"):
         words = ["acl", _s(item.get("name")), _s(item.get("expr"))]
     elif key == "errorfile":
         words = ["errorfile", _s(item.get("code")), _s(item.get("file"))]
@@ -357,6 +381,8 @@ def _render_item(key, item):
 def _render_scalar(kind, key, value):
     """The line for a scalar field, or None when the field is unset."""
     head, typ = SCALARS[kind][key]
+    if typ == "meta":
+        return f"{head[0]} {_s(value)}" if _s(value) else None
     if typ == "flag":
         return " ".join(head) if value else None
     if typ == "optrest":
@@ -411,7 +437,7 @@ def _plan(kind, lines, positions, model, indent):
         new = _render_scalar(kind, key, model.get(key))
         if pos is not None:
             if _render_scalar(kind, key, cls[pos][1]) != new:
-                comment = _split_comment(lines[pos])[1]
+                comment = "" if SCALARS[kind][key][1] == "meta" else _split_comment(lines[pos])[1]
                 out[pos] = [indent + new + (f" {comment}" if comment else "")] if new else []
         elif new:
             pending[key] = [indent + new]
@@ -500,12 +526,17 @@ def _check(kind, model, taken):
                     raise LiveError(f"{key}: '#' starts a comment in haproxy.cfg")
     for b in model.get("bind") or []:
         word(b.get("address"), "Bind address")
-        word(b.get("crt"), "Certificate path")
+        for crt in b.get("crts") or []:
+            word(crt, "Certificate path")
+        if b.get("ssl") and not b.get("crts"):
+            raise LiveError("An SSL listen address needs a certificate: pick one under SSL offloading")
         if _s(b.get("port")) and not re.fullmatch(r"\d+(-\d+)?", _s(b["port"])):
             raise LiveError(f"Bind port must be a number: {_s(b['port'])!r}")
     for a in model.get("acl") or []:
         need(a.get("name"), "ACL name")
         word(a.get("name"), "ACL name")
+        if _s(a.get("name")).startswith(CERT_ACL_PREFIX):
+            raise LiveError(f"ACL names starting with {CERT_ACL_PREFIX} are reserved for certificate ACLs")
         need(a.get("expr"), f"ACL {_s(a.get('name'))}: expression")
     for a in model.get("action") or []:
         t = _s(a.get("type"))
@@ -593,8 +624,156 @@ def _rename_backend_refs(lines, old, new):
                 lines[i] = indent + " ".join([words[0], new] + words[2:]) + (f" {comment}" if comment else "")
 
 
-def _apply_shared(lines, spans, original_name, model):
-    taken = set()
+# ------------------------------------------------------------ certificates ----
+
+def _dedupe_crts(paths):
+    """Unique crt paths in order. A file inside a folder that is also listed is left out: the folder loads it."""
+    out = []
+    for p in paths:
+        p = _s(p)
+        if p and p not in out:
+            out.append(p)
+    folders = [p.rstrip("/") for p in out if p.endswith("/")]
+    return [p for p in out if p.endswith("/") or posixpath.dirname(p) not in folders]
+
+
+def _shared_certs(lines, start, body_end):
+    """Certificates the shared frontends of a frontend declare."""
+    certs = []
+    for _, _, a, b in _blocks(lines, start, body_end):
+        for i in range(a + 1, b):
+            c = _classify("shared", lines[i])
+            if c and c[0] == "certificate":
+                certs.append(c[1]["path"])
+    return certs
+
+
+def _own_certs(lines, start, body_end):
+    """A frontend's own certificates: the first SSL bind's crt paths minus its shared frontends' ones."""
+    blocks = _blocks(lines, start, body_end)
+    shared = set(_shared_certs(lines, start, body_end))
+    for i in _own_positions(lines, start, body_end, blocks):
+        c = _classify("frontend", lines[i])
+        if c and c[0] == "bind" and c[1]["ssl"]:
+            return [p for p in c[1]["crts"] if p not in shared]
+    return []
+
+
+def _sync_binds(lines, start, body_end, own):
+    """Point every SSL bind of a frontend at its own certificates plus its shared frontends' ones."""
+    crts = _dedupe_crts(list(own) + _shared_certs(lines, start, body_end))
+    blocks = _blocks(lines, start, body_end)
+    for i in _own_positions(lines, start, body_end, blocks):
+        c = _classify("frontend", lines[i])
+        if c and c[0] == "bind" and c[1]["ssl"] and c[1]["crts"] != crts:
+            if not crts:
+                raise LiveError("An SSL listen address would be left without a certificate")
+            line = lines[i]
+            indent = line[:len(line) - len(line.lstrip())]
+            lines[i] = indent + _render_item("bind", dict(c[1], crts=crts, comment=_split_comment(line)[1]))
+
+
+def _host_names(paths, certinfo, cn, san):
+    """Host names from the certificates' CommonName and / or Subject Alternative Names."""
+    hosts = []
+    for p in paths:
+        infos = [v for k, v in certinfo.items() if k == p or (p.endswith("/") and posixpath.dirname(k) == p.rstrip("/"))]
+        if not infos:
+            raise LiveError(f"Can't read the host names in {p}: VibeProxyUI couldn't read that certificate")
+        for info in infos:
+            if cn and info.get("cn"):
+                hosts.append(info["cn"])
+            if san:
+                hosts += info.get("san") or []
+    out = []
+    for h in hosts:
+        h = _s(h).lower()
+        if h and re.fullmatch(r"[a-z0-9*._-]+", h) and h not in out:
+            out.append(h)
+    return out
+
+
+def _cert_acl_items(name, hosts):
+    """acl lines matching the Host header (without port) against the host names; *.x.com matches by suffix."""
+    aname = CERT_ACL_PREFIX + name
+    exact = [h for h in hosts if not h.startswith("*.")]
+    wild = [h[1:] for h in hosts if h.startswith("*.")]
+    items = []
+    if exact:
+        items.append({"name": aname, "expr": f"{HOST_FETCH} -i {' '.join(exact)}"})
+    if wild:
+        items.append({"name": aname, "expr": f"{HOST_FETCH} -i -m end {' '.join(wild)}"})
+    return items
+
+
+def _with_cert_acl(cond, aname):
+    """AND aname into a condition (into each || term). "unless" conditions are left alone."""
+    cond = _s(cond)
+    if cond.startswith("unless "):
+        return cond
+    if cond.startswith("if "):
+        cond = cond[3:].strip()
+    terms = [t.split() for t in cond.split("||")] if cond else [[]]
+    return " || ".join(" ".join(t if aname in t else [aname] + t) for t in terms)
+
+
+def _without_cert_acl(cond, aname):
+    if not cond or cond.startswith("unless ") or aname not in cond.split():
+        return cond
+    terms = [[w for w in t.split() if w != aname] for t in cond.split("||")]
+    if any(not t for t in terms):   # a term that was only the certificate ACL: always true without it
+        return ""
+    return " || ".join(" ".join(t) for t in terms)
+
+
+def _form_view(model):
+    """Turn generated parts back into form fields: certificate ACL flags, conditions without aclcrt_<name>."""
+    flags = (model.get("cert_acl") or "").split()
+    model["cert_acl_cn"], model["cert_acl_san"] = "cn" in flags, "san" in flags
+    aname = CERT_ACL_PREFIX + model["name"]
+    for a in model.get("action") or []:
+        a["condition"] = _without_cert_acl(a.get("condition"), aname)
+    model.pop("certacl", None)
+    model.pop("cert_acl", None)
+    return model
+
+
+def _prepare(kind, model, certinfo, shared_certs=()):
+    """Fill in a frontend / shared frontend's generated parts from its form fields: the binds' crt lists,
+    the certificate ACL lines and flags, and aclcrt_<name> in the action conditions."""
+    certs = [_s(p) for p in model.get("certificates") or [] if _s(p)]
+    for p in certs:
+        if not re.fullmatch(r"[^\s#]+", p):
+            raise LiveError(f"Certificate path can't contain spaces or '#': {p!r}")
+    cn, san = bool(model.get("cert_acl_cn")), bool(model.get("cert_acl_san"))
+    model["cert_acl"] = " ".join(w for w, on in (("cn", cn), ("san", san)) if on)
+    model["action"] = [dict(a) for a in model.get("action") or []]
+    if cn or san:
+        if not certs:
+            raise LiveError("Pick a certificate before adding certificate ACLs")
+        hosts = _host_names(certs, certinfo or {}, cn, san)
+        if not hosts:
+            raise LiveError("The certificate has no host names to build an ACL from")
+        model["certacl"] = _cert_acl_items(model["name"], hosts)
+        for a in model["action"]:
+            a["condition"] = _with_cert_acl(a.get("condition"), CERT_ACL_PREFIX + model["name"])
+    else:
+        model["certacl"] = []
+    if kind == "shared":
+        model["certificate"] = [{"path": p} for p in certs]
+    else:
+        crts = _dedupe_crts(certs + list(shared_certs))
+        binds = [dict(b) for b in model.get("bind") or []]
+        if any(b.get("ssl") for b in binds) and not crts:
+            raise LiveError("An SSL listen address needs a certificate: pick one under SSL offloading")
+        for b in binds:
+            b["crts"] = crts if b.get("ssl") else []
+        model["bind"] = binds
+    return model
+
+
+def _apply_shared(lines, spans, original_name, model, certinfo=None):
+    taken = {name for k, name, *_ in spans if k == "frontend"}   # aclcrt_<name> must not clash with a frontend's
     for sp in spans:
         if sp[0] == "frontend":
             taken |= {b[0] for b in _blocks(lines, sp[2], sp[3])}
@@ -604,15 +783,21 @@ def _apply_shared(lines, spans, original_name, model):
         if old_blk is None:
             raise LiveError(f"shared frontend {original_name} is not in haproxy.cfg (it may have changed meanwhile: refresh)")
         taken.discard(original_name)
+    # The primaries' own certificates, read before the shared frontend's certificates change.
+    own = {}
+    if old_span:
+        own[old_span[1]] = _own_certs(lines, old_span[2], old_span[3])
     if model is None:
         del lines[old_blk[2]:old_blk[3] + 1]
-        return lines
+        return _resync(lines, own)
     model = dict(model, name=_s(model.get("name")))
+    _prepare("shared", model, certinfo)
     _check("shared", model, taken)
     primary = _s(model.get("primary"))
     target = _find(spans, "frontend", primary)
     if target is None:
         raise LiveError(f"Primary frontend {primary or '(none)'} not found")
+    own.setdefault(primary, _own_certs(lines, target[2], target[3]))
     _check_acl_names(lines, target[2], target[3], original_name if old_span and old_span[1] == primary else None,
                      model.get("acl") or [])
     desc = _s(model.get("description"))
@@ -630,7 +815,7 @@ def _apply_shared(lines, spans, original_name, model):
         if SHARED_END.match(lines[b].strip()).group(1) == model["name"]:
             end_line = lines[b]
         lines[a:b + 1] = [start_line] + body + [end_line]
-        return lines
+        return _resync(lines, own)
 
     if old_blk:   # moving to another primary: remove it first, then add it there
         del lines[old_blk[2]:old_blk[3] + 1]
@@ -648,18 +833,29 @@ def _apply_shared(lines, spans, original_name, model):
             at = i
             break
     lines[at:at] = block
+    return _resync(lines, own)
+
+
+def _resync(lines, own):
+    """After a shared frontend changed: point the SSL binds of these primaries ({name: own certificates}) at
+    their own plus their shared frontends' certificates."""
+    for name, certs in own.items():
+        sp = _find(_spans(lines), "frontend", name)
+        if sp:
+            _sync_binds(lines, sp[2], sp[3], certs)
     return lines
 
 
-def apply(cfg, kind, original_name, model):
+def apply(cfg, kind, original_name, model, certinfo=None):
     """New config text with `kind original_name` replaced by `model`.
-    original_name None adds a new one; model None deletes it."""
+    original_name None adds a new one; model None deletes it.
+    certinfo: {certificate file path: {"cn": ..., "san": [...]}} for building certificate ACLs."""
     if kind not in KINDS:
         raise LiveError("kind must be frontend, backend or shared")
     lines = cfg.split("\n")
     spans = _spans(lines)
     if kind == "shared":
-        return "\n".join(_apply_shared(lines, spans, original_name, model))
+        return "\n".join(_apply_shared(lines, spans, original_name, model, certinfo))
 
     taken = {name for k, name, *_ in spans if k in (kind, "listen")}   # a frontend and a backend may share a name
     target = None
@@ -670,6 +866,11 @@ def apply(cfg, kind, original_name, model):
         taken.discard(original_name)
     if model is not None:
         model = dict(model, name=_s(model.get("name")))
+        if kind == "frontend":
+            if "certificates" not in model:   # no SSL offloading fields: keep what the binds load
+                model["certificates"] = next((b.get("crts") or [] for b in model.get("bind") or [] if b.get("ssl")), [])
+            shared = _shared_certs(lines, target[2], target[3]) if target else []
+            _prepare(kind, model, certinfo, shared)
         _check(kind, model, taken)
         if kind == "frontend" and target is not None:
             blocks = _blocks(lines, target[2], target[3])
