@@ -1,6 +1,7 @@
 .venv
 data
-haproxy
+haproxy/*
+!haproxy/haproxy.cfg
 **/__pycache__
 *.db
 .git

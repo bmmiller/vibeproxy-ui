@@ -10,11 +10,14 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY vibeproxyui ./vibeproxyui
+# Default haproxy.cfg: copied into an empty config volume on first start (see _ensure_default_config).
+COPY haproxy/haproxy.cfg ./defaults/haproxy.cfg
 
 # Database: PostgreSQL via DATABASE_URL or PGHOST/PGUSER/PGPASSWORD/PGDATABASE (see docker-compose.yml).
 # /data holds files only: the ACME account, certbot lineage and challenge files.
 ENV VIBEPROXYUI_DATA_DIR=/data \
     VIBEPROXYUI_DEFAULT_CERT_DIR=/usr/local/etc/haproxy/certs \
+    VIBEPROXYUI_DEFAULT_CONFIG=/app/defaults/haproxy.cfg \
     VIBEPROXYUI_PORT=8080 \
     PYTHONUNBUFFERED=1
 VOLUME /data

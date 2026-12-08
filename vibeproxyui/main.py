@@ -80,6 +80,20 @@ def _seed_server():
     log.info("seeded server '%s' from environment", name)
 
 
+def _ensure_default_config():
+    """First run with an empty config volume: install the bundled haproxy.cfg so HAProxy can start."""
+    src = os.environ.get("VIBEPROXYUI_DEFAULT_CONFIG", "")
+    dest = os.environ.get("VIBEPROXYUI_SEED_CONFIG_PATH", "/usr/local/etc/haproxy/haproxy.cfg")
+    if not src or not os.path.isfile(src) or not os.path.isdir(os.path.dirname(dest)) or os.path.exists(dest):
+        return
+    with open(src, "rb") as f:
+        data = f.read()
+    with open(dest, "xb") as f:   # "x": never overwrite a config that appeared in the meantime
+        f.write(data)
+    os.chmod(dest, 0o644)
+    log.info("installed default HAProxy config %s", dest)
+
+
 def _ensure_admin():
     if db.one("SELECT username FROM users"):
         return
@@ -116,6 +130,10 @@ async def lifespan(app):
     serializer = URLSafeTimedSerializer(_secret_key(), salt="session")
     _ensure_admin()
     _seed_server()
+    try:
+        _ensure_default_config()
+    except OSError as e:
+        log.warning("could not install default HAProxy config: %s", e)
     try:
         certs.ensure_default_cert(os.environ.get("VIBEPROXYUI_DEFAULT_CERT_DIR", ""))
     except OSError as e:
