@@ -185,6 +185,35 @@ To use an external PostgreSQL instead of the bundled one, set `DATABASE_URL`
 (`postgresql://user:pass@host:5432/db`) or `PGHOST` / `PGUSER` / `PGPASSWORD` / `PGDATABASE` on `vibeproxyui`,
 and remove the `postgres` service.
 
+## Editing frontends and backends
+
+A server's **Frontends & backends** tab lists every `frontend` and `backend` in `haproxy.cfg`, each with a form
+modelled on the pfSense HAProxy package:
+
+- **Frontend:** listen addresses (with SSL and the certificate folder), access control lists with presets like
+  *Host matches* or *Path starts with*, actions (use backend, redirect, deny, set or delete headers, or any other
+  `http-request` / `http-response` rule) with their ACL conditions, default backend, error files and common options.
+- **Backend:** server list (active / backup / disabled, SSL, SSL checks, health check, weight), load balancing
+  algorithm, timeouts and retries, health check method and frequency, cookie and stick-table persistence, ACLs and actions.
+- **Shared frontend:** a site that shares another frontend's IP:port, like pfSense's shared frontends. Its ACLs
+  and actions are stored inside the primary frontend as a marked block:
+
+  ```
+  frontend web
+      bind *:443 ssl crt /usr/local/etc/haproxy/certs/ alpn h2,http/1.1
+      # shared-frontend: organizr-LAN Organizr on the LAN
+      acl organizr hdr(host) -i organizr.example.com
+      use_backend organizr_pool if organizr
+      # end shared-frontend: organizr-LAN
+      default_backend app
+  ```
+
+A form only rewrites the lines whose value changed. Comments, blank lines and directives the form doesn't model
+stay where they are; the form shows those under **Advanced**. Every save shows the diff first and goes through
+the same `haproxy -c` check, backup and reload as the Config tab, and it is recorded in the change log.
+Renaming a backend also updates the `use_backend` / `default_backend` lines that point at it. `listen` sections
+are edited on the Config tab.
+
 ## Live changes through the Runtime API
 
 VibeProxyUI changes as much as it can through the HAProxy Runtime API, so most changes need no reload:

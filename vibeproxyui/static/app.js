@@ -232,7 +232,7 @@ async function pageServer(parts, token) {
   let s;
   try { s = (await api("/api/servers")).find((x) => x.id == id); } catch (e) { return toast(e.message, "err"); }
   if (!s) { view.innerHTML = `<div class="empty">Server not found.</div>`; return; }
-  const tabs = { stats: "Live stats", metrics: "Metrics", network: "Network", config: "Config", events: "Events" };
+  const tabs = { stats: "Live stats", sections: "Frontends & backends", metrics: "Metrics", network: "Network", config: "Config", events: "Events" };
   view.innerHTML = `<div class="page-head"><div><h1>${esc(s.name)}</h1>
       <div class="muted mono">${esc(s.docker_container ? "docker container " + s.docker_container : s.host === "local" ? "local " + s.service_name : s.ssh_user + "@" + s.host)} · ${esc(s.config_path)}</div></div>
     <div class="row"><span id="svc-state" class="pill"><span class="dot"></span>checking…</span>
@@ -260,7 +260,7 @@ ${r.state}` : ""), r.ok ? "ok" : "err");
       setTimeout(checkSvc, 1500);
     });
   });
-  ({ stats: tabStats, metrics: tabMetrics, network: tabNetwork, config: tabConfig, events: tabEvents })[tab](s, token);
+  ({ stats: tabStats, sections: tabSections, metrics: tabMetrics, network: tabNetwork, config: tabConfig, events: tabEvents }[tab] || tabStats)(s, token, parts.slice(2));
 }
 
 async function tabStats(s, token) {

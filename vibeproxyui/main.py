@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from starlette.concurrency import run_in_threadpool
 
-from . import __version__, alerts, certs, changes, db, haproxy, live, netinfo, remote, services
+from . import __version__, alerts, certs, changes, db, haproxy, live, netinfo, remote, sections, services
 
 logging.basicConfig(level=os.environ.get("VIBEPROXYUI_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -515,6 +515,9 @@ async def save_config(server_id: int, request: Request, user=Depends(require_use
     if not content.endswith("\n"):
         content += "\n"
     mode = body.get("mode", "save_reload")  # validate | save | save_reload | save_restart
+    source = "form" if body.get("source") == "form" else "editor"
+    what = str(body.get("summary") or "").strip()[:120]          # e.g. "Edited backend app" from the form editor
+    base_sha = str(body.get("base_sha") or "")                   # the file the edit was made against, if known
     path = s["config_path"]
     tmp = f"{path}.vibeproxyui.tmp"
 
@@ -522,6 +525,10 @@ async def save_config(server_id: int, request: Request, user=Depends(require_use
         steps = []
         old = remote.read_file(s, path)
         old = old.out if old.ok else None
+        if base_sha and (old is None or hashlib.sha256(old.encode()).hexdigest() != base_sha):
+            steps.append({"step": "check", "ok": False, "stdout": "",
+                          "stderr": "haproxy.cfg changed since this edit was prepared. Nothing was saved: reload the page and redo the edit."})
+            return False, steps, old
         w = remote.write_file(s, tmp, content)
         steps.append({"step": "upload", **w.as_dict()})
         if not w.ok:
@@ -555,8 +562,11 @@ async def save_config(server_id: int, request: Request, user=Depends(require_use
                           ("mv <temp file> " + path if st["step"] == "install" else ""),
                           "ok": st.get("ok", True), "out": ((st.get("stderr") or st.get("stdout") or "")).strip()[-400:]}
                          for st in steps if st["step"] in ("validate", "install", "reload", "restart")]
-                change = changes.record(server_id, user, "editor", {"save": "Saved config", "save_reload": "Saved config and reloaded",
-                                        "save_restart": "Saved config and restarted"}.get(mode, mode), ok, old, content,
+                label = {"save": "Saved config", "save_reload": "Saved config and reloaded",
+                         "save_restart": "Saved config and restarted"}.get(mode, mode)
+                if what:
+                    label = what + {"save_reload": ", reloaded", "save_restart": ", restarted"}.get(mode, "")
+                change = changes.record(server_id, user, source, label, ok, old, content,
                                         list(cmds) + shell,
                                         note=next((f"Backup: {st['backup']}" for st in steps if st.get("backup")), ""))
         return ok, steps, change
@@ -566,6 +576,56 @@ async def save_config(server_id: int, request: Request, user=Depends(require_use
         db.log_event(server_id, "config", "info" if ok else "warning",
                      f"{user} {'applied' if ok else 'failed to apply'} config on {s['name']} ({mode})")
     return {"ok": ok, "steps": steps, "change": change}
+
+
+@app.get("/api/servers/{server_id}/sections")
+async def get_sections(server_id: int, user=Depends(require_user)):
+    """Frontends, backends and shared frontends of haproxy.cfg as form fields."""
+    s = _get_server(server_id)
+    res = await run_in_threadpool(remote.read_file, s, s["config_path"])
+    if not res.ok:
+        raise HTTPException(502, f"Could not read {s['config_path']}: {res.err.strip()}")
+    return {"path": s["config_path"], **sections.parse(res.out)}
+
+
+@app.post("/api/servers/{server_id}/sections/preview")
+async def preview_section(server_id: int, request: Request, user=Depends(require_user)):
+    """The whole config with one frontend / backend / shared frontend added, changed or deleted, and its diff.
+    Saving goes through POST /config like the text editor, so it is validated, backed up and logged the same way."""
+    s = _get_server(server_id)
+    body = await request.json()
+    kind, original, model = body.get("kind"), body.get("original") or None, body.get("model")
+    if body.get("delete"):
+        model = None
+        if not original:
+            raise HTTPException(400, "Nothing to delete")
+    elif not isinstance(model, dict):
+        raise HTTPException(400, "model missing")
+    cur = await run_in_threadpool(remote.read_file, s, s["config_path"])
+    if not cur.ok:
+        raise HTTPException(502, f"Could not read {s['config_path']}: {cur.err.strip()}")
+    try:
+        content = sections.apply(cur.out, kind, original, model)
+    except live.LiveError as e:
+        raise HTTPException(400, str(e))
+    if not content.endswith("\n"):
+        content += "\n"
+    label = {"frontend": "frontend", "backend": "backend", "shared": "shared frontend"}.get(kind, kind)
+    name = str((model or {}).get("name") or original).strip()
+    if model is None:
+        summary = f"Deleted {label} {original}"
+    elif not original:
+        summary = f"Added {label} {name}"
+    elif original != name:
+        summary = f"Renamed {label} {original} to {name}"
+    else:
+        summary = f"Edited {label} {name}"
+    d = changes.diff(cur.out, content)
+    lines = d.splitlines()
+    return {"content": content, "diff": d, "summary": summary, "base_sha": hashlib.sha256(cur.out.encode()).hexdigest(),
+            "added": sum(1 for l in lines if l.startswith("+") and not l.startswith("+++")),
+            "removed": sum(1 for l in lines if l.startswith("-") and not l.startswith("---")),
+            "references": sections.references(cur.out, original) if kind == "backend" and model is None else []}
 
 
 @app.post("/api/servers/{server_id}/config/diff")

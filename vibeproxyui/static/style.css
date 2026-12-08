@@ -148,3 +148,13 @@ pre.diff span { display: block; padding: 0 12px; white-space: pre; }
 .change-list a { display: block; padding: 8px 0; border-bottom: 1px solid var(--line); color: var(--text); text-decoration: none; }
 .change-list a:last-child { border-bottom: 0; }
 .change-list a:hover { color: var(--accent); }
+
+/* frontends & backends forms */
+table.rows td { padding: 4px 6px; }
+table.rows input:not([type=checkbox]), table.rows select { width: 100%; padding: 6px 8px; font-size: 13px; }
+table.rows td.c { text-align: center; }
+tr.sub td { background: rgba(59,130,246,.04); }
+label.radio { flex-direction: row; align-items: flex-start; gap: 10px; color: var(--text); font-size: 13.5px; padding: 6px 0; }
+label.radio > span { display: flex; flex-direction: column; gap: 2px; }
+label.radio input { margin-top: 3px; accent-color: var(--accent); }
+.sticky-actions { position: sticky; bottom: 0; background: var(--bg); padding: 12px 0; margin-top: 16px; border-top: 1px solid var(--line); justify-content: flex-end; z-index: 5; }
