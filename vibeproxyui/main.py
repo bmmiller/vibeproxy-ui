@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import logging
 import os
+import posixpath
 import re
 import secrets
 import shlex
@@ -522,6 +523,7 @@ async def save_config(server_id: int, request: Request, user=Depends(require_use
     base_sha = str(body.get("base_sha") or "")                   # the file the edit was made against, if known
     path = s["config_path"]
     tmp = f"{path}.vibeproxyui.tmp"
+    files = _crt_list_files(s, body.get("files"))
 
     def work():
         steps = []
@@ -531,6 +533,17 @@ async def save_config(server_id: int, request: Request, user=Depends(require_use
             steps.append({"step": "check", "ok": False, "stdout": "",
                           "stderr": "haproxy.cfg changed since this edit was prepared. Nothing was saved: reload the page and redo the edit."})
             return False, steps, old
+        # Generated crt-list files are named by their content, so writing them never changes what the running
+        # HAProxy loads; the config that uses them is validated next.
+        if files:
+            d = _crt_list_dir(s)
+            r = remote.run(s, f"mkdir -p {shlex.quote(d)}")
+            for fp, text in files.items():
+                if r.ok:
+                    r = remote.write_file(s, fp, text)
+            steps.append({"step": "crt-list", "command": f"write {', '.join(files)}", **r.as_dict()})
+            if not r.ok:
+                return False, steps, old
         w = remote.write_file(s, tmp, content)
         steps.append({"step": "upload", **w.as_dict()})
         if not w.ok:
@@ -545,6 +558,7 @@ async def save_config(server_id: int, request: Request, user=Depends(require_use
         steps.append({"step": "install", "backup": backup, **b.as_dict()})
         if not b.ok:
             return False, steps, old
+        _prune_crt_lists(s, content)
         if mode in ("save_reload", "save_restart"):
             action = "reload" if mode == "save_reload" else "restart"
             r, state_msg = live.service_with_state(s, action)
@@ -580,6 +594,40 @@ async def save_config(server_id: int, request: Request, user=Depends(require_use
     return {"ok": ok, "steps": steps, "change": change}
 
 
+def _crt_list_dir(s):
+    """Where generated crt-list files go: crt-lists/ next to haproxy.cfg."""
+    return posixpath.join(posixpath.dirname(s["config_path"]), "crt-lists")
+
+
+CRT_LIST_NAME = re.compile(r"^[A-Za-z0-9_.:-]+\.crtlist$")
+
+
+def _crt_list_files(s, files):
+    """The generated crt-list files a save may write: only *.crtlist in the crt-lists folder, made by VibeProxyUI."""
+    if not files:
+        return {}
+    if not isinstance(files, dict):
+        raise HTTPException(400, "files must be an object")
+    out = {}
+    for fp, text in files.items():
+        if posixpath.dirname(fp) != _crt_list_dir(s) or not CRT_LIST_NAME.match(posixpath.basename(fp)):
+            raise HTTPException(400, f"Not a crt-list file VibeProxyUI writes: {fp}")
+        if not isinstance(text, str) or len(text) > 1_000_000 or not text.startswith(sections.CRTLIST_MARK):
+            raise HTTPException(400, f"Not a generated crt-list: {fp}")
+        out[fp] = text
+    return out
+
+
+def _prune_crt_lists(s, content):
+    """Delete generated crt-lists the installed config no longer uses."""
+    d = _crt_list_dir(s)
+    res = remote.run(s, f"ls {shlex.quote(d)} 2>/dev/null")
+    for name in res.out.split() if res.ok else []:
+        fp = posixpath.join(d, name)
+        if CRT_LIST_NAME.match(name) and fp not in content:
+            remote.run(s, f"rm -f {shlex.quote(fp)}")
+
+
 @app.get("/api/servers/{server_id}/sections")
 async def get_sections(server_id: int, user=Depends(require_user)):
     """Frontends, backends and shared frontends of haproxy.cfg as form fields."""
@@ -596,6 +644,7 @@ def _crt_paths(parsed):
     """Every certificate file / folder the config's frontends and shared frontends load."""
     out = []
     for fe in parsed["frontends"]:
+        out += fe["certificates"]
         for b in fe["bind"]:
             out += b.get("crts") or []
     for sh in parsed["shared"]:
@@ -620,11 +669,12 @@ async def preview_section(server_id: int, request: Request, user=Depends(require
     if not cur.ok:
         raise HTTPException(502, f"Could not read {s['config_path']}: {cur.err.strip()}")
     certinfo = {}
-    if model and (model.get("cert_acl_cn") or model.get("cert_acl_san")):
-        wanted = _crt_paths(sections.parse(cur.out)) + list(model.get("certificates") or [])
+    if kind in ("frontend", "shared"):   # host names for certificate ACLs, and folder contents for crt-lists
+        wanted = _crt_paths(sections.parse(cur.out)) + list((model or {}).get("certificates") or [])
         _, certinfo = await run_in_threadpool(certs.scan_installed, s, list(dict.fromkeys(wanted)))
+    crtlists = {"base": _crt_list_dir(s), "files": {}}
     try:
-        content = sections.apply(cur.out, kind, original, model, certinfo)
+        content = sections.apply(cur.out, kind, original, model, certinfo, crtlists)
     except live.LiveError as e:
         raise HTTPException(400, str(e))
     if not content.endswith("\n"):
@@ -644,7 +694,8 @@ async def preview_section(server_id: int, request: Request, user=Depends(require
     return {"content": content, "diff": d, "summary": summary, "base_sha": hashlib.sha256(cur.out.encode()).hexdigest(),
             "added": sum(1 for l in lines if l.startswith("+") and not l.startswith("+++")),
             "removed": sum(1 for l in lines if l.startswith("-") and not l.startswith("---")),
-            "references": sections.references(cur.out, original) if kind == "backend" and model is None else []}
+            "references": sections.references(cur.out, original) if kind == "backend" and model is None else [],
+            "files": crtlists["files"]}
 
 
 @app.post("/api/servers/{server_id}/config/diff")

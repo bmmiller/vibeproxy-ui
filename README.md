@@ -228,8 +228,29 @@ to its own host names:
 ```
 
 The `# vibeproxyui-…` comments record the form's choices; the ACL lines are rebuilt from the certificate on every
-save. Per-certificate SNI filters and SSL options (pfSense's crt-list settings) aren't in the form; for those, write a
-crt-list file and add `crt-list <file>` to a listen address's other options.
+save. The additional certificates have their own CommonName / SAN checkboxes, as in pfSense.
+
+**SNI filter, OCSP stapling and certificate-specific SSL options** (pfSense's crt-list settings) are set per site
+too. When any site of a frontend uses one, the frontend's SSL listen addresses load a generated crt-list instead of
+`crt` options. It lives in `crt-lists/` next to haproxy.cfg, is named after its content, and is shown in the save
+dialog; the `# vibeproxyui-certificate…` comments stay the source of truth, so don't edit the file by hand.
+Folders are expanded to one line per certificate, and a certificate VibeProxyUI later issues into that folder is
+added to the crt-list (and loaded live through the Runtime API). Unused generated crt-lists are deleted after a
+successful save. For example, to serve one certificate only for `protect.example.com` with HTTP/2:
+
+```
+    bind *:443 ssl crt-list /usr/local/etc/haproxy/crt-lists/web-3f2a9c01d4.crtlist
+    # vibeproxyui-certificate: /usr/local/etc/haproxy/certs/
+    # shared-frontend: protect-LAN
+    # vibeproxyui-certificate-sni: protect.example.com
+    # vibeproxyui-certificate-ssl-options: alpn h2,http/1.1
+    # vibeproxyui-certificate: /usr/local/etc/haproxy/certs/example.com.pem
+```
+
+**ACL "Not"** negates an ACL everywhere its name is used in a condition (`!name`), like pfSense's Not checkbox;
+`CS` is case sensitive. To fix two frontends that both `bind *:443` (HAProxy then splits connections between
+them at random), turn the second one into a shared frontend of the first: one listener, with each site chosen
+by SNI and Host.
 
 A form only rewrites the lines whose value changed. Comments, blank lines and directives the form doesn't model
 stay where they are; the form shows those under **Advanced**. Every save shows the diff first and goes through

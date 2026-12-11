@@ -136,13 +136,13 @@ function aclToForm(a) {
   const m = (a.expr || "").match(/^(\S+)((?:\s+-i)?)\s+(\S.*)$/);
   const preset = m && ACL_PRESETS.find((p) => p[0] && p[0] === m[1]);
   if (preset && !m[3].startsWith("-") && (preset[2] || !m[2]))
-    return { name: a.name, fetch: preset[0], value: m[3], cs: preset[2] ? !m[2] : false, comment: a.comment || "" };
-  return { name: a.name, fetch: "", value: a.expr || "", cs: false, comment: a.comment || "" };
+    return { name: a.name, fetch: preset[0], value: m[3], cs: preset[2] ? !m[2] : false, not: !!a.not, comment: a.comment || "" };
+  return { name: a.name, fetch: "", value: a.expr || "", cs: false, not: !!a.not, comment: a.comment || "" };
 }
 function aclFromForm(a) {
   const preset = ACL_PRESETS.find((p) => p[0] === a.fetch);
   const expr = !a.fetch ? val(a.value).trim() : `${a.fetch}${preset && preset[2] && !a.cs ? " -i" : ""} ${val(a.value).trim()}`;
-  return { name: val(a.name).trim(), expr, comment: a.comment || "" };
+  return { name: val(a.name).trim(), expr, not: !!a.not, comment: a.comment || "" };
 }
 function actionToForm(a) {
   const known = ACTIONS.some((x) => x[0] && x[0] === a.type);
@@ -156,7 +156,8 @@ const aclCols = () => [
   { key: "name", label: "Name", ph: "organizr", width: "16%" },
   { key: "fetch", label: "Expression", type: "select", options: ACL_PRESETS.map((p) => [p[0], p[1]]), width: "20%", onChange: () => true },
   { key: "value", label: "Value", ph: (it) => it.fetch ? (it.fetch === "src" ? "192.168.1.0/24" : it.fetch.startsWith("path") ? "/api" : "organizr.example.com") : "hdr(host) -i organizr.example.com" },
-  { key: "cs", label: "Case sensitive", type: "check", width: "100px", hidden: (it) => !(ACL_PRESETS.find((p) => p[0] === it.fetch) || [])[2] },
+  { key: "cs", label: "CS", type: "check", width: "50px", hidden: (it) => !(ACL_PRESETS.find((p) => p[0] === it.fetch) || [])[2] },
+  { key: "not", label: "Not", type: "check", width: "50px" },
 ];
 const actionCols = (backends, inBackend) => [
   { key: "type", label: "Action", type: "select", width: "21%", onChange: () => true,
@@ -184,13 +185,15 @@ async function sectionEditor(s, token, kind, name) {
   if (!isNew && !orig) { $("#tab").innerHTML = `<div class="card empty">No ${esc(kind)} named ${esc(name)} in haproxy.cfg. <a href="${base}">Back to the list</a></div>`; return; }
   const m = JSON.parse(JSON.stringify(orig || {
     frontend: { name: "", description: "", disabled: false, mode: "http", bind: [{ address: "*", port: "80", ssl: false, options: "" }],
-      certificates: [], cert_acl_cn: false, cert_acl_san: false, acl: [], action: [], errorfile: [], default_backend: "", maxconn: "", timeout_client: "", timeout_http_request: "",
+      certificates: [], cert_acl_cn: false, cert_acl_san: false, cert_acl_more_cn: false, cert_acl_more_san: false,
+      sni_filter: "", ocsp: false, ssl_options: "", acl: [], action: [], errorfile: [], default_backend: "", maxconn: "", timeout_client: "", timeout_http_request: "",
       forwardfor: true, httplog: false, http_server_close: false, other: "" },
     backend: { name: "", description: "", disabled: false, mode: "", balance: "roundrobin", server: [], acl: [], action: [], errorfile: [],
       httpchk: null, ssl_hello_chk: false, log_checks: false, default_server: "", forwardfor: false, cookie: "", stick_table: "", stick_on: "",
       retries: "", timeout_connect: "", timeout_server: "", timeout_check: "", other: "" },
     shared: { name: "", description: "", primary: query.get("primary") || (d.frontends[0] || {}).name || "",
-      certificates: [], cert_acl_cn: false, cert_acl_san: false, acl: [], action: [], other: "" },
+      certificates: [], cert_acl_cn: false, cert_acl_san: false, cert_acl_more_cn: false, cert_acl_more_san: false,
+      sni_filter: "", ocsp: false, ssl_options: "", acl: [], action: [], other: "" },
   }[kind]));
   const acls = (m.acl || []).map(aclToForm), actions = (m.action || []).map(actionToForm);
   const backends = d.backends.map((b) => b.name);
@@ -232,9 +235,17 @@ async function sectionEditor(s, token, kind, name) {
         <span class="hint">${kind === "shared" ? "Added to the primary frontend's SSL listen addresses; HAProxy picks the certificate by SNI."
           : "A folder loads every certificate in it; HAProxy picks one by SNI. Shared frontends add their own certificates."}</span></label>
       <label id="cert-other-wrap">Certificate path<input id="cert-other" placeholder="${esc(certHome)}site.pem"></label>
-      <div class="full"><div class="hint" style="margin-bottom:6px">Additional certificates</div><div id="cert-more"></div></div>
       ${chk("cert_acl_cn", "Add ACL for certificate CommonName", `Only this ${title}'s actions run for requests whose Host is the certificate's CommonName`)}
       ${chk("cert_acl_san", "Add ACL for certificate Subject Alternative Names", "Same, for every name on the certificate (wildcards match any subdomain)")}
+      ${txt("sni_filter", "SNI filter", { ph: "plex.example.com   or   *.example.com !public.example.com",
+        hint: "Serve these certificates only for these names (crt-list SNI filter). Blank = the names on the certificates." })}
+      <label class="check" style="align-self:end"><input type="checkbox" data-f="ocsp" ${m.ocsp ? "checked" : ""}>OCSP stapling
+        <span class="hint" style="margin-left:6px">HAProxy fetches and refreshes OCSP responses itself (<span class="mono">ocsp-update on</span>)</span></label>
+      <div class="full"><div class="hint" style="margin-bottom:6px">Additional certificates</div><div id="cert-more"></div></div>
+      ${chk("cert_acl_more_cn", "Add ACL for the additional certificates' CommonName")}
+      ${chk("cert_acl_more_san", "Add ACL for the additional certificates' Subject Alternative Names")}
+      ${txt("ssl_options", "Advanced certificate-specific SSL options", { full: true, ph: "alpn h2,http/1.1 ciphers ECDHE+AESGCM ssl-min-ver TLSv1.2",
+        hint: "Options for these certificates only, separated by spaces: alpn, ciphers, ciphersuites, curves, ssl-min-ver, ssl-max-ver, no-ca-names, …" })}
       <p class="hint full" id="cert-note"></p>
     </div></fieldset>`;
   if (kind === "backend") html += `
@@ -345,8 +356,13 @@ async function sectionEditor(s, token, kind, name) {
       const ssl = fe && (fe.bind || []).some((b) => b.ssl);
       const any = certMain() || moreCerts.some((c) => c.path);
       if (kind === "shared" && any && !ssl) msgs.push(`Frontend ${esc(m.primary)} has no SSL listen address, so these certificates won't be used.`);
-      if ((m.cert_acl_cn || m.cert_acl_san) && !any) msgs.push("Pick a certificate for the certificate ACLs.");
-      if ((m.cert_acl_cn || m.cert_acl_san) && any) msgs.push(`Generates <span class="mono">acl aclcrt_${esc(m.name || "name")}</span> from the certificates' host names and adds it to every action's condition (except <span class="mono">unless</span> ones).`);
+      const acl = m.cert_acl_cn || m.cert_acl_san || m.cert_acl_more_cn || m.cert_acl_more_san;
+      if ((m.cert_acl_more_cn || m.cert_acl_more_san) && !moreCerts.some((c) => c.path)) msgs.push("Add an additional certificate for its ACL options.");
+      if ((m.sni_filter || "").trim() || m.ocsp || (m.ssl_options || "").trim())
+        msgs.push(`SNI filter, OCSP and SSL options need a crt-list: the frontend's SSL listen addresses then load a generated
+          <span class="mono">crt-lists/${esc(kind === "shared" ? m.primary : m.name || "frontend")}-….crtlist</span> next to haproxy.cfg instead of <span class="mono">crt</span> options.`);
+      if (acl && !any) msgs.push("Pick a certificate for the certificate ACLs.");
+      if (acl && any) msgs.push(`Generates <span class="mono">acl aclcrt_${esc(m.name || "name")}</span> from the certificates' host names and adds it to every action's condition (except <span class="mono">unless</span> ones).`);
       $("#cert-note").innerHTML = msgs.join("<br>");
     };
     (m.certificates || []).slice(1).forEach((p) => moreCerts.push({ path: p }));
@@ -355,7 +371,7 @@ async function sectionEditor(s, token, kind, name) {
     other.addEventListener("input", certNote);
     rowsTable($("#cert-more"), "cert-rows", [{ key: "path", label: "Certificate", type: "select", options: certOpts }],
       moreCerts, "Add certificate", () => ({ path: "" }), certNote);
-    $$("[data-f=cert_acl_cn], [data-f=cert_acl_san], [data-f=primary], [data-f=name]").forEach((i) => i.addEventListener(i.tagName === "INPUT" && i.type !== "checkbox" ? "input" : "change", certNote));
+    $$("[data-f=cert_acl_cn], [data-f=cert_acl_san], [data-f=cert_acl_more_cn], [data-f=cert_acl_more_san], [data-f=sni_filter], [data-f=ocsp], [data-f=ssl_options], [data-f=primary], [data-f=name]").forEach((i) => i.addEventListener(i.tagName === "INPUT" && i.type !== "checkbox" ? "input" : "change", certNote));
     certNote();
   }
 
@@ -445,7 +461,7 @@ async function sectionEditor(s, token, kind, name) {
     syncStick(true);
   }
 
-  rowsTable($("#acls"), "acl-rows", aclCols(), acls, "Add ACL", () => ({ name: "", fetch: "hdr(host)", value: "", cs: false }));
+  rowsTable($("#acls"), "acl-rows", aclCols(), acls, "Add ACL", () => ({ name: "", fetch: "hdr(host)", value: "", cs: false, not: false }));
   rowsTable($("#actions"), "act-rows", actionCols(backends, kind === "backend"), actions, "Add action",
     () => ({ type: kind === "backend" ? "http-request set-header" : "use_backend", custom: "", params: "", condition: acls.length ? acls[acls.length - 1].name : "" }));
   if (kind !== "shared") rowsTable($("#errorfiles"), "err-rows", [
@@ -468,7 +484,7 @@ async function sectionEditor(s, token, kind, name) {
       ${((x.stdout || "") + (x.stderr || "")).trim() ? `<pre class="out">${esc(((x.stdout || "") + "\n" + (x.stderr || "")).trim())}</pre>` : ""}</div>`).join("");
   };
   const apply = async (p, mode, btn) => busy(btn, async () => {
-    const r = await api(`/api/servers/${s.id}/config`, { method: "POST", body: { content: p.content, mode, source: "form", summary: p.summary, base_sha: p.base_sha } });
+    const r = await api(`/api/servers/${s.id}/config`, { method: "POST", body: { content: p.content, mode, source: "form", summary: p.summary, base_sha: p.base_sha, files: p.files } });
     showSteps(r);
     toast(r.ok ? p.summary : "Not applied: see the details below", r.ok ? "ok" : "err");
     if (r.change) showChange(r.change);
@@ -487,6 +503,8 @@ async function sectionEditor(s, token, kind, name) {
         It is checked with <span class="mono">haproxy -c</span> first; if HAProxy rejects it, nothing changes.
         ${mode === "save" ? "HAProxy keeps running the old config until the next reload." : "A reload is graceful: open connections finish on the old config."}</p>
       ${diffHtml(p.diff)}
+      ${Object.entries(p.files || {}).map(([f, text]) => `<p class="muted" style="margin:12px 0 4px">Writes <span class="mono">${esc(f)}</span>:</p>
+        <pre class="out">${esc(text)}</pre>`).join("")}
       <div class="modal-actions"><button class="btn" id="rv-cancel">Cancel</button><button class="btn primary" id="rv-apply">${label}</button></div>`);
     $("#rv-cancel").onclick = closeModal;
     $("#rv-apply").onclick = () => { closeModal(); apply(p, mode, btn); };
@@ -494,7 +512,7 @@ async function sectionEditor(s, token, kind, name) {
   $$("[data-go]").forEach((b) => b.onclick = () => busy(b, async () => {
     const p = await preview(false);
     if (b.dataset.go === "validate") {
-      const r = await api(`/api/servers/${s.id}/config`, { method: "POST", body: { content: p.content, mode: "validate" } });
+      const r = await api(`/api/servers/${s.id}/config`, { method: "POST", body: { content: p.content, mode: "validate", files: p.files } });
       showSteps(r);
       return toast(r.ok ? "HAProxy accepts this configuration" : "HAProxy rejected it: see the details below", r.ok ? "ok" : "err");
     }

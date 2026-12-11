@@ -118,8 +118,9 @@ def service_with_state(server, action, timeout=60):
 
 # ----------------------------------------------------------- certificates ----
 
-def update_cert_live(server, path, pem, cert_dir):
-    """Hot-swap (or hot-add) a certificate. Returns (ok, message). The file on disk must already be written."""
+def update_cert_live(server, path, pem, cert_dir, crt_lists=()):
+    """Hot-swap (or hot-add) a certificate. Returns (ok, message). The file on disk must already be written.
+    crt_lists: [(generated crt-list, line)] a new certificate was added to on disk; it is added to them live too."""
     if not has_runtime(server):
         return False, "no runtime API (stats source is not socket:)"
     ok, out = rt(server, "show ssl cert", expect=r"filename")
@@ -131,7 +132,8 @@ def update_cert_live(server, path, pem, cert_dir):
         ok, lists = rt(server, "show ssl crt-list", expect=r".")
         candidates = [l.strip() for l in lists.splitlines() if l.strip() and not l.startswith("#")]
         crt_list = next((c for c in candidates if c.rstrip("/") == cert_dir.rstrip("/")), None)
-        if not crt_list:
+        crt_lists = [(f, line) for f, line in crt_lists if f in candidates]
+        if not crt_list and not crt_lists:
             return False, f"{cert_dir} is not a crt-list or certificate directory used by a bind"
         ok, out = rt(server, f"new ssl cert {path}", expect=r"New empty certificate store")
         if not ok:
@@ -144,11 +146,17 @@ def update_cert_live(server, path, pem, cert_dir):
     if not ok:
         rt(server, f"abort ssl cert {path}", expect=r".")
         return False, f"commit ssl cert: {out[:200]}"
-    if crt_list:
-        ok, out = rt(server, f"add ssl crt-list {crt_list} {path}", expect=r"Success")
-        if not ok:
-            return False, f"add ssl crt-list: {out[:200]}"
-        return True, f"added live to {crt_list} via runtime API (no reload)"
+    if crt_list or crt_lists:
+        if crt_list:
+            ok, out = rt(server, f"add ssl crt-list {crt_list} {path}", expect=r"Success")
+            if not ok:
+                return False, f"add ssl crt-list: {out[:200]}"
+        for f, line in crt_lists:
+            ok, out = rt(server, f"add ssl crt-list {f} <<\n{line}\n", expect=r"Success")
+            if not ok:
+                return False, f"add ssl crt-list {f}: {out[:200]}"
+        where = ", ".join(([crt_list] if crt_list else []) + [f for f, _ in crt_lists])
+        return True, f"added live to {where} via runtime API (no reload)"
     return True, "updated live via runtime API (no reload)"
 
 

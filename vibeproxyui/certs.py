@@ -261,9 +261,10 @@ def _deploy(cert, reload=True):
     r = remote.run(server, f"mv {tmp_q} {target_q}")
     if not r.ok:
         return False, f"install failed: {r.err.strip()}"
+    added = add_to_crt_lists(server, target, cert_dir)
     live_msg = ""
     if reload and live.has_runtime(server):
-        live_ok, live_msg = live.update_cert_live(server, target, bundle, cert_dir)
+        live_ok, live_msg = live.update_cert_live(server, target, bundle, cert_dir, added)
         if live_ok:
             info = cert_info(chain)
             db.execute("UPDATE certificates SET deployed_fingerprint=?, deployed_at=?, expires_at=? WHERE id=?",
@@ -285,6 +286,34 @@ def _deploy(cert, reload=True):
             return False, f"certificate written to {target} but reload failed: {(r.err or r.out).strip()}"
         return True, f"deployed to {server['name']}:{target}; reloaded HAProxy" + (f" (live update skipped: {live_msg})" if live_msg else "")
     return True, f"deployed to {server['name']}:{target}"
+
+
+def add_to_crt_lists(server, target, cert_dir):
+    """Add a certificate newly written into cert_dir to the crt-lists VibeProxyUI generated from that folder
+    (their `# vibeproxyui-folder:` lines), so HAProxy keeps loading it after a reload. Returns [(crt-list, line)]."""
+    d = posixpath.join(posixpath.dirname(server.get("config_path") or ""), "crt-lists")
+    res = remote.run(server, f"ls {shlex.quote(d)} 2>/dev/null")
+    added = []
+    for name in res.out.split() if res.ok else []:
+        if not name.endswith(".crtlist"):
+            continue
+        fp = posixpath.join(d, name)
+        cur = remote.read_file(server, fp)
+        if not cur.ok or not cur.out.startswith("# vibeproxyui crt-list"):
+            continue
+        lines = cur.out.splitlines()
+        if any(l.split()[:1] == [target] for l in lines):
+            continue
+        new = []
+        for l in lines:
+            if l.startswith("# vibeproxyui-folder:"):
+                rest = l[len("# vibeproxyui-folder:"):].strip()
+                folder, _, tail = rest.partition(" ")
+                if folder.rstrip("/") == cert_dir.rstrip("/"):
+                    new.append(target + (" " + tail if tail else ""))
+        if new and remote.write_file(server, fp, "\n".join(lines + new) + "\n").ok:
+            added += [(fp, l) for l in new]
+    return added
 
 
 # --------------------------------------------------------------- issue ----
