@@ -67,9 +67,10 @@ recreates only the containers whose image changed:
 | `haproxy` | `haproxy:lts` | the current HAProxy LTS branch. Pin `haproxy:3.2` (for example) to stay on one branch |
 | `vibeproxyui` | `ghcr.io/bmmiller/vibeproxy-ui:${VIBEPROXYUI_TAG:-latest}` | VibeProxyUI's GitHub releases |
 
-VibeProxyUI images are built from GitHub releases. Release `v1.2.3` is published as `1.2.3`, `1.2`, `1` and `latest`,
-so `VIBEPROXYUI_TAG` in `.env` picks how closely you follow: `latest`, `1` (no breaking changes), `1.2`
-(fixes only) or `1.2.3` (exact). Pre-releases (`v1.3.0-rc.1`) get only their own tag. The running version is shown
+VibeProxyUI images are built from GitHub releases, versioned `YYYY.MM.N` (year, month, release number in that
+month). Release `2026.12.1` is published as `2026.12.1`, `2026.12` and `latest`, so `VIBEPROXYUI_TAG` in `.env`
+picks how closely you follow: `latest`, `2026.12` (that month's releases only) or `2026.12.1` (exact).
+Pre-releases (`2026.12.2-rc.1`) get only their own tag. The running version is shown
 next to the logo, in `/healthz` and as `vibeproxyui_build_info` in `/metrics`.
 
 To update: `docker compose up -d`. Recreating the `haproxy` container drops open connections, so do it in a quiet
@@ -344,9 +345,9 @@ DATABASE_URL=postgresql://vibeproxyui:secret@localhost:5432/vibeproxyui python -
 
 ## Releasing
 
-Publish a GitHub release with a `vX.Y.Z` tag (Releases → Draft a new release → create the tag). The
-`Release image` workflow builds the image for `linux/amd64`, stamps the version into it and
-pushes the tags to `ghcr.io/bmmiller/vibeproxy-ui`.
+Publish a GitHub release with a `YYYY.MM.N` tag such as `2026.12.1` (Releases → Draft a new release → create
+the tag; N starts at 1 each month). The `Release image` workflow builds the image for `linux/amd64`, stamps the
+version into it and pushes the tags to `ghcr.io/bmmiller/vibeproxy-ui`.
 
 ## License
 

@@ -60,8 +60,8 @@ $("#logout").addEventListener("click", async () => { await api("/api/logout", { 
 async function boot() {
   try {
     const me = await api("/api/me"); $("#whoami").textContent = me.username;
-    $("#version").textContent = me.version === "dev" ? "dev" : "v" + me.version;
-    $("#version").title = me.version === "dev" ? "Built from source" : "GitHub release v" + me.version;
+    $("#version").textContent = me.version;
+    $("#version").title = me.version === "dev" ? "Built from source" : "GitHub release " + me.version;
   } catch { return; }
   $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
   route();
