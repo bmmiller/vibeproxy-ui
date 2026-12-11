@@ -1,7 +1,8 @@
 # Publishing a GitHub release builds the VibeProxyUI image and pushes it to GitHub Container Registry.
 #
-# Versions are YYYY.MM.N: year, month, and the release number within that month.
+# Versions are YYYY.M.N: year, month (1–12, no leading zero), and the release number within that month.
 #
+#   release 2027.1.1       → ghcr.io/bmmiller/vibeproxy-ui:2027.1.1, :2027.1 and :latest
 #   release 2026.12.1      → ghcr.io/bmmiller/vibeproxy-ui:2026.12.1, :2026.12 and :latest
 #   release 2026.12.2-rc.1 → ghcr.io/bmmiller/vibeproxy-ui:2026.12.2-rc.1 only (pre-releases don't move the other tags)
 #
@@ -25,13 +26,13 @@ jobs:
       - name: Check out the release tag
         run: git clone --depth 1 --branch "$GITHUB_REF_NAME" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" .
 
-      # Not semver: a zero-padded month (2027.01.1) is fine here, while semver parsing would reject it.
+      # No leading zeros (2027.1.1, not 2027.01.1), so each month has one image tag (:2027.1).
       - name: Version from the release tag
         id: ver
         run: |
           v="${GITHUB_REF_NAME#v}"
-          if ! [[ "$v" =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "::error::Release tag must look like 2026.12.1 (YYYY.MM.N, optionally -rc.1), got $GITHUB_REF_NAME"
+          if ! [[ "$v" =~ ^[0-9]{4}\.([1-9]|1[0-2])\.[1-9][0-9]*(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Release tag must look like 2027.1.1 (YYYY.M.N with no leading zeros, optionally -rc.1), got $GITHUB_REF_NAME"
             exit 1
           fi
           final=true
