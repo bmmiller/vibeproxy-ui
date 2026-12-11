@@ -25,11 +25,11 @@ other machines over SSH (systemd).
 | | |
 |---|---|
 | **Live stats**: each backend with its servers and their client connections, status at a glance, maintenance / drain actions<br>![Live stats](docs/screenshots/live-stats.png) | **Metrics**: sessions, request rate, traffic, response codes, errors, response time<br>![Metrics](docs/screenshots/metrics.png) |
-| **Config editor**: validate, save, reload, restore backups<br>![Config editor](docs/screenshots/config-editor.png) | **Certificates**: Let's Encrypt / ACME, issued, deployed and renewed automatically<br>![Certificates](docs/screenshots/certificates.png) |
-| **Events**: backend state changes, auto start, config and certificate history<br>![Events](docs/screenshots/events.png) | |
+| **Config**: the running haproxy.cfg, change history and backups; edit, validate, save and reload<br>![Config editor](docs/screenshots/config-editor.png) | **Certificates**: Let's Encrypt / ACME, issued, deployed and renewed automatically<br>![Certificates](docs/screenshots/certificates.png) |
+| **Events**: backend state changes, auto start, config and certificate history<br>![Events](docs/screenshots/events.png) | **Frontends & backends**: pfSense-style forms. Here a shared frontend with its certificate, SNI filter, ACLs (case sensitive / Not) and actions<br>![Shared frontend editor](docs/screenshots/frontend-editor.png) |
 
-The screenshots come from a demo setup, with generated traffic and a simulated backend outage.
-The certificate was issued by [Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's test CA.
+The screenshots come from a demo setup, with generated traffic, a simulated backend outage and test
+certificates for `example.test` names.
 
 ## Quick start (Docker)
 
@@ -192,8 +192,10 @@ A server's **Frontends & backends** tab lists every `frontend` and `backend` in 
 modelled on the pfSense HAProxy package:
 
 - **Frontend:** listen addresses, SSL offloading (below), access control lists with presets like
-  *Host matches* or *Path starts with*, actions (use backend, redirect, deny, set or delete headers, or any other
-  `http-request` / `http-response` rule) with their ACL conditions, default backend, error files and common options.
+  *Host matches* or *Path starts with*, actions (pfSense's list: use backend, allow / deny / tarpit / auth, redirect,
+  Lua actions and services, header add / set / delete / replace, set method / path / query / uri / status, for
+  `http-request`, `http-response` and `http-after-response`, plus `tcp-request` / `tcp-response` accept, reject
+  and close; *Custom* takes any other rule) with their ACL conditions, default backend, error files and common options.
 - **Backend:** server list (active / backup / disabled, SSL, SSL checks, health check, weight), load balancing
   algorithm, timeouts and retries, health check method and frequency, cookie and stick-table persistence, ACLs and actions.
 - **Shared frontend:** a site that shares another frontend's IP:port, like pfSense's shared frontends. Its ACLs
