@@ -110,7 +110,14 @@ ORDER = {
     "shared": ["cert_acl", "cert_sni", "cert_ocsp", "cert_ssl", "certificate", "certacl", "acl_not", "acl", "action"],
 }
 
-ACTION_HEADS = ("http-request", "http-response")
+ACTION_HEADS = ("http-request", "http-response", "http-after-response")
+TCP_HEADS = {"tcp-request": ("connection", "content", "session"), "tcp-response": ("content",)}
+# Action types the form edits (pfSense's list). "<head> lua" stands for `<head> lua.<script>`: the script name is
+# the first parameter.
+ACTION_RE = re.compile(r"(http-request|http-response|http-after-response) [a-z0-9-]+"
+                       r"|tcp-request (connection|content|session) [a-z0-9-]+|tcp-response content [a-z0-9-]+")
+FRONTEND_ONLY = ("use_backend", "tcp-request connection ", "tcp-request session ")
+BACKEND_ONLY = ("tcp-response ",)
 
 
 # ------------------------------------------------------------------ lines ----
@@ -238,9 +245,13 @@ def _parse_action(kind, words):
         params, cond = _split_condition(words[1:])
         if len(params) == 1:
             return {"type": "use_backend", "params": params[0], "condition": cond}
-    if words[0] in ACTION_HEADS and len(words) >= 2:
-        params, cond = _split_condition(words[2:])
-        return {"type": f"{words[0]} {words[1]}", "params": " ".join(params), "condition": cond}
+    n = 2 if words[0] in ACTION_HEADS else 3 if words[1:2] and words[1] in TCP_HEADS.get(words[0], ()) else 0
+    if n and len(words) >= n:
+        head, verb = " ".join(words[:n - 1]), words[n - 1]
+        params, cond = _split_condition(words[n:])
+        if verb.startswith("lua.") and len(verb) > 4:   # http-request lua.<script> args
+            verb, params = "lua", [verb[4:]] + params
+        return {"type": f"{head} {verb}", "params": " ".join(params), "condition": cond}
     if words[0] == "redirect" and len(words) >= 3:
         params, cond = _split_condition(words[1:])
         return {"type": "redirect", "params": " ".join(params), "condition": cond}
@@ -395,7 +406,11 @@ def _render_item(key, item):
     elif key == "errorfile":
         words = ["errorfile", _s(item.get("code")), _s(item.get("file"))]
     elif key == "action":
-        words = [_s(item.get("type")), _s(item.get("params"))] + _render_condition(item.get("condition"))
+        t, params = _s(item.get("type")), _s(item.get("params"))
+        if t.endswith(" lua"):   # <head> lua.<script> args
+            script, _, params = params.partition(" ")
+            t = f"{t}.{script}"
+        words = [t, params] + _render_condition(item.get("condition"))
     else:   # server
         addr, port = _s(item.get("address")), _s(item.get("port"))
         words = ["server", _s(item.get("name")), f"{addr}:{port}" if port else addr]
@@ -575,13 +590,18 @@ def _check(kind, model, taken):
     for a in model.get("action") or []:
         t = _s(a.get("type"))
         need(t, "Action")
+        if kind == "backend" and t.startswith(FRONTEND_ONLY):
+            raise LiveError(f"{t.strip()} only works in a frontend")
+        if kind != "backend" and t.startswith(BACKEND_ONLY):
+            raise LiveError(f"{t.strip()} only works in a backend")
         if t == "use_backend":
-            if kind == "backend":
-                raise LiveError("use_backend only works in a frontend")
             need(a.get("params"), "Use backend: backend")
             word(a.get("params"), "Use backend: backend")
-        elif not (t == "redirect" or re.fullmatch(r"(http-request|http-response) [a-z0-9-]+", t)):
-            raise LiveError(f"Action {t!r}: use http-request …, http-response …, redirect or use_backend")
+        elif not (t == "redirect" or ACTION_RE.fullmatch(t)):
+            raise LiveError(f"Action {t!r}: use http-request …, http-response …, http-after-response …, "
+                            "tcp-request …, tcp-response …, redirect or use_backend")
+        elif t.endswith(" lua") or t.endswith(" use-service"):
+            need(a.get("params"), f"{t}: Lua script name")
         elif t == "redirect":
             need(a.get("params"), "Redirect: parameters")
     for e in model.get("errorfile") or []:
