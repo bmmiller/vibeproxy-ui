@@ -1,6 +1,7 @@
 """Read HAProxy statistics (HTTP stats page or runtime API socket)."""
 import csv
 import io
+import re
 import shlex
 import socket
 
@@ -10,7 +11,7 @@ from . import remote
 
 INT_FIELDS = ["scur", "smax", "stot", "rate", "req_rate", "bin", "bout",
               "hrsp_2xx", "hrsp_4xx", "hrsp_5xx", "econ", "eresp", "rtime", "qcur",
-              "chkfail", "downtime", "weight", "act", "bck", "lastchg"]
+              "chkfail", "downtime", "weight", "act", "bck", "lastchg", "slim"]
 
 
 class StatsError(Exception):
@@ -124,3 +125,31 @@ def summarize(rows):
         "sessions": sum(r["scur"] or 0 for r in fronts),
         "req_rate": sum(r["req_rate"] or 0 for r in fronts),
     }
+
+
+SESS_RE = re.compile(r"^(0x[0-9a-f]+):\s+(.*)$")
+
+
+def parse_sessions(text, limit=2000):
+    """Client connections from `show sess`: [{id, src, fe, be, srv, age}], at most `limit`."""
+    out = []
+    for line in text.splitlines():
+        m = SESS_RE.match(line.strip())
+        if not m:
+            continue
+        kv = dict(w.split("=", 1) for w in m.group(2).split() if "=" in w and not w.startswith(("rq[", "rp[")))
+        if not kv.get("src") or kv.get("src") == "unix":
+            continue
+        out.append({"id": m.group(1), "src": kv.get("src", ""), "fe": kv.get("fe", ""), "be": kv.get("be", ""),
+                    "srv": kv.get("srv", ""), "age": kv.get("age", "")})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_sessions(server):
+    """Client connections through the runtime API, or [] when there's no runtime socket."""
+    if not _is_socket(server):
+        return []
+    res = runtime_cmd(server, "show sess")
+    return parse_sessions(res.out) if res.ok else []

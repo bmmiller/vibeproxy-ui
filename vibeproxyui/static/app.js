@@ -263,54 +263,117 @@ ${r.state}` : ""), r.ok ? "ok" : "err");
   ({ stats: tabStats, sections: tabSections, metrics: tabMetrics, network: tabNetwork, config: tabConfig, events: tabEvents }[tab] || tabStats)(s, token, parts.slice(2));
 }
 
+// Live stats, laid out like pfSense's HAProxy widget: one block per backend with its servers under it
+// (sessions and a status icon each) and, from the runtime API, the client connections on each server.
+const statsPrefs = JSON.parse(localStorage.getItem("statsPrefs") || '{"clients":true,"details":false}');
+
+function statusIcon(r) {
+  const s = (r.status || "").toUpperCase();
+  const [cls, glyph] = s === "NO CHECK" ? ["nocheck", "✓"] : s.startsWith("UP") && s.includes("/") ? ["warn", "✓"]
+    : s.startsWith("UP") || s === "OPEN" ? ["up", "✓"] : s.startsWith("DOWN") || s === "STOP" ? ["down", "✕"]
+    : s.includes("MAINT") ? ["maint", "⏸"] : s.startsWith("DRAIN") || s.startsWith("NOLB") ? ["warn", "↓"] : ["unk", "?"];
+  const tip = [r.status, r.check_status && `check ${r.check_status}`].filter(Boolean).join(" · ");
+  return `<span class="si ${cls}" title="${esc(tip)}">${glyph}</span>`;
+}
+
+function statsDetails(r) {
+  const bits = [r.addr && r.addr, r.weight != null && !["FRONTEND", "BACKEND"].includes(r.svname) && `weight ${r.weight}`,
+    r.check_status && `check ${r.check_status}`, `total ${fmtNum(r.stot)}`, r.req_rate != null && `${r.req_rate} req/s`,
+    `in ${fmtBytes(r.bin)}`, `out ${fmtBytes(r.bout)}`, r.hrsp_5xx && `5xx ${fmtNum(r.hrsp_5xx)}`,
+    (r.econ || r.eresp) && `errors ${fmtNum((r.econ || 0) + (r.eresp || 0))}`, r.changed_at && `changed ${ago(r.changed_at)}`];
+  return bits.filter(Boolean).map(esc).join(" · ");
+}
+
 async function tabStats(s, token) {
-  $("#tab").innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:12px"><div id="sum" class="row"></div>
-    <span class="muted" id="upd"></span></div><div class="card table-wrap" id="tbl"></div>`;
-  const load = async (refresh) => {
-    const d = await api(`/api/servers/${s.id}/stats${refresh ? "?refresh=1" : ""}`);
-    if (token !== routeToken) return;
+  $("#tab").innerHTML = `<div class="stats-head">
+      <div id="sum" class="row" style="gap:14px"></div>
+      <div class="row" style="gap:14px;margin-left:auto">
+        <label class="check"><input type="checkbox" id="st-clients" ${statsPrefs.clients ? "checked" : ""}>Clients</label>
+        <label class="check"><input type="checkbox" id="st-details" ${statsPrefs.details ? "checked" : ""}>Details</label>
+        <span class="muted" id="upd"></span></div></div>
+    <div id="tbl"></div>`;
+  let d = null;
+  const sessCell = (cur, lim) => `${fmtNum(cur ?? 0)}${lim ? ` <span class="muted">/ ${fmtNum(lim)}</span>` : ""}`;
+
+  const render = () => {
+    if (!d) return;
     $("#upd").textContent = d.ts ? `updated ${ago(d.ts)}` : "";
-    if (d.error) { $("#tbl").innerHTML = `<div class="error mono">${esc(d.error)}</div>`; return; }
+    if (d.error) { $("#tbl").innerHTML = `<div class="card error mono">${esc(d.error)}</div>`; return; }
     const m = d.summary || {};
-    $("#sum").innerHTML = [["Frontends", m.frontends], ["Backends", m.backends], ["Servers up", `${m.servers_up}/${m.servers_total}`],
-      ["Down", m.servers_down], ["Maint/Drain", m.servers_maint], ["Sessions", m.sessions], ["Req/s", m.req_rate]]
-      .map(([l, v]) => `<div class="kpi"><div class="v">${esc(v ?? "–")}</div><div class="l">${l}</div></div>`).join("");
-    const byProxy = {};
-    d.rows.forEach((r) => (byProxy[r.proxy] ||= []).push(r));
-    const rt = d.runtime_enabled;
-    let html = `<table><thead><tr><th>Name</th><th>Status</th><th>Check</th><th class="num">Weight</th><th class="num">Sessions</th><th class="num">Max</th>
-      <th class="num">Total</th><th class="num">Req/s</th><th class="num">In</th><th class="num">Out</th><th class="num">5xx</th><th class="num">Errors</th>
-      <th>Last change</th>${rt ? "<th></th>" : ""}</tr></thead><tbody>`;
-    for (const [px, rows] of Object.entries(byProxy)) {
-      rows.sort((a, b) => (a.svname === "FRONTEND" ? -1 : a.svname === "BACKEND" ? 1 : 0) - (b.svname === "FRONTEND" ? -1 : b.svname === "BACKEND" ? 1 : 0));
-      const isBackend = rt && rows.some((r) => r.svname === "BACKEND");
-      html += `<tr class="group"><td colspan="${rt ? 13 : 13}">${esc(px)}</td>${rt ? `<td class="num">${isBackend
-        ? `<button class="btn small" data-addsrv="${esc(px)}">+ Add server</button>` : ""}</td>` : ""}</tr>`;
-      for (const r of rows) {
-        const w = statusWord(r.status), isSrv = !["FRONTEND", "BACKEND"].includes(r.svname);
-        html += `<tr><td>${isSrv ? "&nbsp;&nbsp;" : ""}${esc(r.svname)}</td><td><span class="badge ${w}">${esc(r.status)}</span></td>
-          <td class="muted">${esc(r.check_status)}</td><td class="num">${r.weight ?? ""}</td><td class="num">${fmtNum(r.scur)}</td><td class="num">${fmtNum(r.smax)}</td>
-          <td class="num">${fmtNum(r.stot)}</td><td class="num">${r.req_rate ?? ""}</td><td class="num">${fmtBytes(r.bin)}</td><td class="num">${fmtBytes(r.bout)}</td>
-          <td class="num">${fmtNum(r.hrsp_5xx)}</td><td class="num">${fmtNum((r.econ || 0) + (r.eresp || 0))}</td>
-          <td class="muted">${r.changed_at ? ago(r.changed_at) : ""}</td>
-          ${rt ? `<td class="num" style="white-space:nowrap">${isSrv && isBackend ? ["ready", "drain", "maint"].map((st) => `<button class="btn small" data-rt="${st}" data-px="${esc(r.proxy)}" data-sv="${esc(r.svname)}">${st}</button>`).join(" ")
-            + ` <button class="btn small" data-editsrv="${esc(r.proxy)}|${esc(r.svname)}" title="Edit weight / address">edit</button>` : ""}</td>` : ""}</tr>`;
-      }
+    const down = m.servers_down || 0, maint = m.servers_maint || 0;
+    $("#sum").innerHTML = `<span><b>${m.servers_up ?? 0}/${m.servers_total ?? 0}</b> <span class="muted">servers up</span></span>`
+      + (down ? `<span class="lvl-critical"><b>${down}</b> down</span>` : "")
+      + (maint ? `<span class="lvl-warning"><b>${maint}</b> in maintenance / drain</span>` : "")
+      + `<span><b>${fmtNum(m.sessions ?? 0)}</b> <span class="muted">sessions</span></span>`
+      + `<span><b>${m.req_rate ?? 0}</b> <span class="muted">req/s</span></span>`;
+
+    const rt = d.runtime_enabled, details = statsPrefs.details;
+    const fronts = d.rows.filter((r) => r.svname === "FRONTEND");
+    const backends = d.rows.filter((r) => r.svname === "BACKEND");
+    const servers = (px) => d.rows.filter((r) => r.proxy === px && !["FRONTEND", "BACKEND"].includes(r.svname));
+    const clients = {};
+    if (statsPrefs.clients) (d.sessions || []).forEach((c) => (clients[`${c.be}/${c.srv}`] ||= []).push(c));
+    const detailRow = (r, cls = "") => details ? `<tr class="st-detail ${cls}"><td colspan="4">${statsDetails(r)}</td></tr>` : "";
+    const open = $$("#tbl details[open]").map((x) => x.dataset.key);   // keep an open action menu open across refreshes
+
+    let html = `<div class="stats-cols">`;
+    if (fronts.length) {
+      html += `<div class="sblock"><table class="stbl"><thead><tr><th>Frontends</th><th class="num">Sessions</th><th class="c">Status</th><th></th></tr></thead><tbody>`
+        + fronts.map((r) => `<tr class="st-px"><td>${esc(r.proxy)}</td><td class="num">${sessCell(r.scur, r.slim)}</td><td class="c">${statusIcon(r)}</td><td></td></tr>${detailRow(r)}`).join("")
+        + `</tbody></table></div>`;
     }
-    $("#tbl").innerHTML = html + "</tbody></table>";
-    $$("[data-rt]").forEach((b) => b.onclick = () => busy(b, async () => {
-      const r = await api(`/api/servers/${s.id}/runtime`, { method: "POST", body: { proxy: b.dataset.px, svname: b.dataset.sv, state: b.dataset.rt } });
-      toast(r.ok ? `Runtime API: set server ${b.dataset.px}/${b.dataset.sv} state ${b.dataset.rt}
+    for (const b of backends) {
+      const srvs = servers(b.proxy);
+      html += `<div class="sblock"><table class="stbl"><thead><tr><th>Backend / servers</th><th class="num">Sessions</th><th class="c">Status</th><th></th></tr></thead><tbody>
+        <tr class="st-px"><td>${esc(b.proxy)}</td><td class="num">${sessCell(b.scur, b.slim)}</td><td class="c">${statusIcon(b)}</td>
+          <td class="num">${rt ? `<button class="icon-btn" data-addsrv="${esc(b.proxy)}" title="Add a server to ${esc(b.proxy)}">+</button>` : ""}</td></tr>${detailRow(b)}`;
+      for (const r of srvs) {
+        const st = (r.status || "").toUpperCase(), inMaint = st.includes("MAINT"), key = `${r.proxy}/${r.svname}`;
+        const cl = clients[key] || [];
+        html += `<tr class="st-srv"><td title="${esc(r.addr || "")}">${esc(r.svname)}</td>
+          <td class="num">${st === "NO CHECK" ? `<span class="nocheck-txt">no check</span>` : fmtNum(r.scur ?? 0)}</td>
+          <td class="c">${statusIcon(r)}</td>
+          <td class="num st-act">${rt ? `<button class="icon-btn ${inMaint ? "go" : "stop"}" data-rt="${inMaint ? "ready" : "maint"}" data-px="${esc(r.proxy)}" data-sv="${esc(r.svname)}"
+              title="${inMaint ? "Take out of maintenance (ready)" : "Put in maintenance"}">${inMaint ? "▶" : "■"}</button><details class="act-menu" data-key="${esc(key)}" ${open.includes(key) ? "open" : ""}>
+              <summary class="icon-btn" title="More actions">⋯</summary><div class="menu">
+                ${["ready", "drain", "maint"].map((x) => `<button data-rt="${x}" data-px="${esc(r.proxy)}" data-sv="${esc(r.svname)}">${{ ready: "Ready", drain: "Drain (no new sessions)", maint: "Maintenance" }[x]}</button>`).join("")}
+                <button data-editsrv="${esc(key)}">Edit weight / address…</button></div></details>` : ""}</td></tr>${detailRow(r, "srv")}`;
+        html += cl.slice(0, 10).map((c) => `<tr class="st-client"><td>${esc(c.src)}</td><td colspan="3" class="num" style="white-space:nowrap">${esc(c.age)} <span class="muted">/ ${esc(c.id)}</span></td></tr>`).join("");
+        if (cl.length > 10) html += `<tr class="st-client"><td colspan="4" class="muted">+ ${cl.length - 10} more connections</td></tr>`;
+      }
+      if (!srvs.length) html += `<tr class="st-srv"><td colspan="4" class="muted">No servers</td></tr>`;
+      html += `</tbody></table></div>`;
+    }
+    $("#tbl").innerHTML = html + `</div>` + (statsPrefs.clients && !rt ? `<p class="hint">Client connections need the runtime API (a <span class="mono">socket:</span> stats source).</p>` : "");
+
+    $$("#tbl [data-rt]").forEach((btn) => btn.onclick = () => busy(btn, async () => {
+      const r = await api(`/api/servers/${s.id}/runtime`, { method: "POST", body: { proxy: btn.dataset.px, svname: btn.dataset.sv, state: btn.dataset.rt } });
+      toast(r.ok ? `Runtime API: set server ${btn.dataset.px}/${btn.dataset.sv} state ${btn.dataset.rt}
 haproxy.cfg not changed` + (r.state ? `; ${r.state}` : "") : (r.stdout || r.stderr),
         !r.ok ? "err" : r.state && !r.state.startsWith("server state saved") ? "" : "ok");
+      $$("#tbl details[open]").forEach((x) => x.open = false);
       load(true);
     }));
-    $$("[data-addsrv]").forEach((b) => b.onclick = () => backendServerForm(s, b.dataset.addsrv, null, () => load(true)));
-    $$("[data-editsrv]").forEach((b) => b.onclick = () => {
-      const [px, sv] = b.dataset.editsrv.split("|");
+    $$("#tbl [data-addsrv]").forEach((btn) => btn.onclick = () => backendServerForm(s, btn.dataset.addsrv, null, () => load(true)));
+    $$("#tbl [data-editsrv]").forEach((btn) => btn.onclick = () => {
+      const [px, sv] = [btn.dataset.editsrv.slice(0, btn.dataset.editsrv.indexOf("/")), btn.dataset.editsrv.slice(btn.dataset.editsrv.indexOf("/") + 1)];
+      btn.closest("details").open = false;
       backendServerForm(s, px, d.rows.find((r) => r.proxy === px && r.svname === sv), () => load(true));
     });
   };
+
+  const load = async (refresh) => {
+    const q = new URLSearchParams();
+    if (refresh) q.set("refresh", "1");
+    if (statsPrefs.clients) q.set("clients", "1");
+    const r = await api(`/api/servers/${s.id}/stats?${q}`);
+    if (token !== routeToken) return;
+    d = r;
+    render();
+  };
+  const pref = (k) => (e) => { statsPrefs[k] = e.target.checked; localStorage.setItem("statsPrefs", JSON.stringify(statsPrefs)); k === "clients" ? load(false) : render(); };
+  $("#st-clients").onchange = pref("clients");
+  $("#st-details").onchange = pref("details");
   await load(false).catch((e) => toast(e.message, "err"));
   every(10000, () => load(false), token);
 }

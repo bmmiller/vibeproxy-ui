@@ -312,13 +312,15 @@ async def overview(user=Depends(require_user)):
 
 
 @app.get("/api/servers/{server_id}/stats")
-async def server_stats(server_id: int, refresh: bool = False, user=Depends(require_user)):
+async def server_stats(server_id: int, refresh: bool = False, clients: bool = False, user=Depends(require_user)):
+    """Stats rows; with clients=1 also the current client connections (runtime API `show sess`)."""
     s = _get_server(server_id)
     snap = await _latest(s, max_age=0 if refresh else 15)
     states = {(r["proxy"], r["svname"]): r["changed_at"] for r in db.query(
         "SELECT proxy, svname, changed_at FROM backend_state WHERE server_id=?", (server_id,))}
     rows = [r | {"changed_at": states.get((r["proxy"], r["svname"]))} for r in snap["rows"]]
-    return {"ts": snap["ts"], "error": snap["error"], "rows": rows,
+    sessions = await run_in_threadpool(haproxy.fetch_sessions, s) if clients and not snap["error"] else []
+    return {"ts": snap["ts"], "error": snap["error"], "rows": rows, "sessions": sessions,
             "summary": haproxy.summarize(snap["rows"]) if snap["rows"] else None,
             "runtime_enabled": (s["stats_url"] or "").startswith("socket:")}
 

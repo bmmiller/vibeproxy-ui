@@ -24,7 +24,7 @@ other machines over SSH (systemd).
 
 | | |
 |---|---|
-| **Live stats**: every frontend, backend and server, with drain / maint buttons<br>![Live stats](docs/screenshots/live-stats.png) | **Metrics**: sessions, request rate, traffic, response codes, errors, response time<br>![Metrics](docs/screenshots/metrics.png) |
+| **Live stats**: each backend with its servers and their client connections, status at a glance, maintenance / drain actions<br>![Live stats](docs/screenshots/live-stats.png) | **Metrics**: sessions, request rate, traffic, response codes, errors, response time<br>![Metrics](docs/screenshots/metrics.png) |
 | **Config editor**: validate, save, reload, restore backups<br>![Config editor](docs/screenshots/config-editor.png) | **Certificates**: Let's Encrypt / ACME, issued, deployed and renewed automatically<br>![Certificates](docs/screenshots/certificates.png) |
 | **Events**: backend state changes, auto start, config and certificate history<br>![Events](docs/screenshots/events.png) | |
 
@@ -51,7 +51,7 @@ The compose file starts:
   VibeProxyUI registers it automatically on first run.
 
 The bundled `haproxy.cfg` has an empty `app` backend. Add your servers to it in the **Config** tab, or with
-**+ Add server** on the **Live stats** tab.
+**+** on a backend on the **Live stats** tab.
 
 The containers other than HAProxy share a private network, `vibeproxyui` (`172.30.0.0/24`, bridge `vibeproxyui0`
 on the VM). HAProxy reaches them, and VibeProxyUI reaches HAProxy's runtime API, through its gateway `172.30.0.1`.
