@@ -624,6 +624,51 @@ async function tabEvents(s, token) {
 }
 
 // --------------------------------------------------------- certificates ----
+// Follow certbot's output for one certificate in #out, polling until the run ends (or the page changes).
+async function watchCertLog(c, token, onDone) {
+  const st = watchCertLog.state ||= {};
+  if (st.id === c.id && st.token === token && st.active) return;  // already following this run
+  Object.assign(st, { id: c.id, token, active: true });
+  $("#out").innerHTML = `<div class="card cert-log" style="margin-top:16px">
+    <div class="row" style="justify-content:space-between"><h2 style="margin:0">certbot · ${esc(c.name)}</h2>
+      <div class="row"><span id="log-state" class="pill on"><span class="dot amber"></span>starting…</span><span id="log-time" class="muted mono"></span>
+      <label class="check" style="margin:0"><input type="checkbox" id="log-follow" checked>Follow</label>
+      <button class="btn small ghost" id="log-close">Close</button></div></div>
+    <pre class="out log-out" id="log-out"></pre></div>`;
+  const out = $("#log-out");
+  $("#log-close").onclick = () => { st.active = false; $("#out").innerHTML = ""; };
+  let since = 0, run = null;
+  const fmtDur = (s) => s < 60 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
+  while (st.active && st.id === c.id && token === routeToken) {
+    let d;
+    try { d = await api(`/api/certificates/${c.id}/log?since=${since}`); } catch (e) { toast(e.message, "err"); break; }
+    if (!$("#log-out")) break;  // closed or re-rendered
+    if (run !== null && d.run !== run) since = 0;  // a newer run started
+    run = d.run;
+    if (d.lines.length) {
+      const atBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
+      out.insertAdjacentHTML("beforeend", d.lines.map((l) => {
+        const cls = /error|failed|problem|unauthorized|timed out/i.test(l) ? "log-bad"
+          : /^(certbot finished|installed|successfully|congratulations)/i.test(l.trim()) ? "log-good"
+          : l.startsWith("$ ") ? "log-cmd" : /^(waiting|performing|requesting|renewing|installing|cleaning)/i.test(l.trim()) ? "log-step" : "";
+        return `<span class="${cls}">${esc(l) || " "}</span>`;
+      }).join(""));
+      if ($("#log-follow").checked && (atBottom || since === 0)) out.scrollTop = out.scrollHeight;
+    }
+    since = d.next;
+    const state = d.running ? ["amber", "running"] : d.ok ? ["green", "succeeded"] : d.ok === false ? ["red", "failed"] : ["", "last run"];
+    $("#log-state").innerHTML = `<span class="dot ${state[0]}"></span>${state[1]}${d.user ? ` · ${esc(d.user)}` : ""}`;
+    if (d.started) $("#log-time").textContent = d.running ? fmtDur(Date.now() / 1000 - d.started) : d.ended ? `took ${fmtDur(d.ended - d.started)}` : fmtTime(d.started);
+    if (!d.running) {
+      if (!d.lines.length && since === 0) out.innerHTML = `<span class="muted">No log yet for this certificate.</span>`;
+      if (!d.stored && st.active) onDone?.(d);
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  st.active = false;
+}
+
 async function pageCerts(_, token) {
   view.innerHTML = `<div class="page-head"><div><h1>Certificates</h1><div class="muted">Let's Encrypt and other ACME CAs · issued with certbot, deployed to HAProxy, renewed automatically</div></div>
     <button class="btn primary" id="add">+ New certificate</button></div><div class="card table-wrap" id="list"></div><div id="out"></div>`;
@@ -641,17 +686,26 @@ async function pageCerts(_, token) {
           <td>${c.auto_renew ? "✓" : "–"}</td>
           <td class="num" style="white-space:nowrap"><button class="btn small primary" data-issue="${c.id}">${c.expires_at ? "Renew now" : "Issue"}</button>
             <button class="btn small" data-deploy="${c.id}" ${c.expires_at ? "" : "disabled"}>Deploy</button>
+            <button class="btn small" data-clog="${c.id}" ${c.has_log ? "" : "disabled"} title="certbot output of the ${c.running ? "current" : "last"} run">Log</button>
             <button class="btn small" data-cedit="${c.id}">Edit</button></td></tr>`;
       }).join("")}</tbody></table>` : `<div class="empty">No certificates yet.<br><br>HTTP-01 needs your domain's DNS pointing at this HAProxy on port 80, with
         <span class="mono">/.well-known/acme-challenge/</span> forwarded to VibeProxyUI (the bundled haproxy.cfg does this).</div>`;
     $$("[data-cedit]").forEach((b) => b.onclick = () => certForm(d.certificates.find((c) => c.id == b.dataset.cedit), d));
+    const follow = (c) => watchCertLog(c, token, (r) => {
+      toast(r.ok ? `${c.name}: certificate issued and installed` : `${c.name}: certbot failed, see the log`, r.ok ? "ok" : "err");
+      load();
+    });
     $$("[data-issue]").forEach((b) => b.onclick = () => busy(b, async () => {
       const c = d.certificates.find((x) => x.id == b.dataset.issue);
-      $("#out").innerHTML = `<div class="card" style="margin-top:16px"><h2>certbot</h2><div class="muted">Talking to the ACME server… this can take a minute.</div></div>`;
-      const r = await api(`/api/certificates/${c.id}/issue${c.expires_at ? "?force=1" : ""}`, { method: "POST" });
-      $("#out").innerHTML = `<div class="card" style="margin-top:16px"><h2>certbot <span class="${r.ok ? "" : "lvl-critical"}">${r.ok ? "succeeded" : "failed"}</span></h2><pre class="out" style="max-height:420px">${esc(r.output)}</pre></div>`;
-      toast(r.ok ? "Certificate issued and deployed" : "certbot failed — see output", r.ok ? "ok" : "err"); load();
+      if (c.running) return follow(c);
+      try { await api(`/api/certificates/${c.id}/issue${c.expires_at ? "?force=1" : ""}`, { method: "POST" }); }
+      catch (e) { if (!/already running/.test(e.message)) return toast(e.message, "err"); }
+      load(); follow(c);
     }));
+    $$("[data-clog]").forEach((b) => b.onclick = () => follow(d.certificates.find((x) => x.id == b.dataset.clog)));
+    // A run started elsewhere (auto renewal, another browser): follow it.
+    const running = d.certificates.find((c) => c.running);
+    if (running && !watchCertLog.state?.active) follow(running);
     $$("[data-deploy]").forEach((b) => b.onclick = () => busy(b, async () => {
       const r = await api(`/api/certificates/${b.dataset.deploy}/deploy`, { method: "POST" });
       toast(r.output, r.ok ? "ok" : "err"); load();

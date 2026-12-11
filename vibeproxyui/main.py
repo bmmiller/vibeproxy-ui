@@ -704,6 +704,8 @@ def _public_cert(c):
         out[f] = ""
     out["domains"] = [d for d in c["domains"].split(",") if d]
     out["days_left"] = int((c["expires_at"] - time.time()) // 86400) if c["expires_at"] else None
+    out["has_log"] = bool(out.pop("last_log", "")) or certs.is_running(c["id"])
+    out["running"] = certs.is_running(c["id"])
     return out
 
 
@@ -797,9 +799,20 @@ async def delete_cert(cert_id: int, remove_file: bool = False, user=Depends(requ
 
 @app.post("/api/certificates/{cert_id}/issue")
 async def issue_cert(cert_id: int, force: bool = False, user=Depends(require_user)):
+    """Start certbot in the background. Follow it with GET /api/certificates/{id}/log."""
     if not db.one("SELECT id FROM certificates WHERE id=?", (cert_id,)):
         raise HTTPException(404, "Certificate not found")
-    return await run_in_threadpool(certs.issue, cert_id, force, user)
+    if not certs.start_issue(cert_id, force, user):
+        raise HTTPException(409, "certbot is already running for this certificate")
+    return {"started": True}
+
+
+@app.get("/api/certificates/{cert_id}/log")
+def cert_log(cert_id: int, since: int = 0, user=Depends(require_user)):
+    """certbot output of the current run (lines from `since` on), or of the last run."""
+    if not db.one("SELECT id FROM certificates WHERE id=?", (cert_id,)):
+        raise HTTPException(404, "Certificate not found")
+    return certs.live_log(cert_id, since)
 
 
 @app.post("/api/certificates/{cert_id}/deploy")

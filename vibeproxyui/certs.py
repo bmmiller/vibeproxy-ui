@@ -47,6 +47,95 @@ def _lock(cert_id):
     return _locks.setdefault(cert_id, threading.Lock())
 
 
+def is_running(cert_id):
+    return _lock(cert_id).locked()
+
+
+# ---- live log of the current / last issue run, per certificate (read by the Certificates page) ----
+
+_logs = {}
+_logs_lock = threading.Lock()
+LOG_MAX_LINES = 5000
+
+
+def _log_start(cert_id, user):
+    with _logs_lock:
+        prev = _logs.get(cert_id, {})
+        _logs[cert_id] = {"run": prev.get("run", 0) + 1, "lines": [], "running": True, "ok": None,
+                          "user": user, "started": time.time(), "ended": None}
+
+
+def _log(cert_id, text):
+    with _logs_lock:
+        entry = _logs.get(cert_id)
+        if entry is None:
+            return
+        for line in str(text).rstrip("\n").split("\n"):
+            entry["lines"].append(line)
+        if len(entry["lines"]) > LOG_MAX_LINES:
+            del entry["lines"][:len(entry["lines"]) - LOG_MAX_LINES]
+
+
+def _log_end(cert_id, ok):
+    with _logs_lock:
+        entry = _logs.get(cert_id)
+        if entry is None:
+            return ""
+        entry.update(running=False, ok=ok, ended=time.time())
+        text = "\n".join(entry["lines"])
+    db.execute("UPDATE certificates SET last_log=? WHERE id=?", (text[-200000:], cert_id))
+    return text
+
+
+def live_log(cert_id, since=0):
+    """Lines of the current run from `since` on. After a restart, the stored log of the last run."""
+    with _logs_lock:
+        entry = _logs.get(cert_id)
+        if entry is not None:
+            lines = entry["lines"]
+            since = since if 0 <= since <= len(lines) else 0
+            return {k: v for k, v in entry.items() if k != "lines"} | {"lines": lines[since:], "next": len(lines),
+                                                                         "stored": False}
+    row = db.one("SELECT last_log, last_attempt, status FROM certificates WHERE id=?", (cert_id,))
+    lines = (row["last_log"].split("\n") if row and row["last_log"] else [])
+    return {"run": 0, "running": False, "ok": None if not row else row["status"] == "valid", "user": "",
+            "started": row["last_attempt"] if row else None, "ended": None,
+            "lines": lines[since:] if 0 <= since <= len(lines) else lines, "next": len(lines), "stored": True}
+
+
+def _run_certbot(cert_id, cmd, timeout=600):
+    """Run certbot, streaming its output into the live log. Returns (ok, output)."""
+    # unbuffered: lines reach the log as certbot prints them; no Python deprecation noise from its libraries
+    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONWARNINGS="ignore")
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
+    except FileNotFoundError:
+        msg = f"'{CERTBOT}' not found. Run VibeProxyUI from the Docker image or `pip install certbot`."
+        _log(cert_id, msg)
+        return False, msg
+    timed_out = threading.Event()
+
+    def kill():
+        timed_out.set()
+        p.kill()
+
+    timer = threading.Timer(timeout, kill)
+    timer.start()
+    out = []
+    try:
+        for line in p.stdout:
+            out.append(line)
+            _log(cert_id, line)
+        p.wait()
+    finally:
+        timer.cancel()
+    if timed_out.is_set():
+        msg = f"certbot timed out after {timeout // 60} minutes"
+        _log(cert_id, msg)
+        return False, "".join(out) + "\n" + msg
+    return p.returncode == 0, "".join(out).strip()
+
+
 def default_cert_dir(server):
     return posixpath.join(posixpath.dirname(server.get("config_path") or "/usr/local/etc/haproxy/haproxy.cfg"), "certs")
 
@@ -203,49 +292,87 @@ def _deploy(cert, reload=True):
 def issue(cert_id, force=False, user="system"):
     """Obtain or renew a certificate, then deploy it if it changed. Returns dict with ok + output."""
     with _lock(cert_id):
-        cert = db.one("SELECT * FROM certificates WHERE id=?", (cert_id,))
-        if not cert:
-            return {"ok": False, "output": "Certificate not found"}
-        db.execute("UPDATE certificates SET status='running', last_attempt=? WHERE id=?", (time.time(), cert_id))
-        cmd = _certbot_cmd(cert, force=force)
+        _log_start(cert_id, user)
+        return _issue_logged(cert_id, force, user)
+
+
+def start_issue(cert_id, force=False, user="system"):
+    """Run issue() in the background. False if a run for this certificate is already going."""
+    lock = _lock(cert_id)
+    if not lock.acquire(blocking=False):
+        return False
+    _log_start(cert_id, user)  # before returning, so the page's first log poll sees this run
+
+    def run():
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-            output = (p.stdout + "\n" + p.stderr).strip()
-            ok = p.returncode == 0
-        except FileNotFoundError:
-            ok, output = False, f"'{CERTBOT}' not found. Run VibeProxyUI from the Docker image or `pip install certbot`."
-        except subprocess.TimeoutExpired:
-            ok, output = False, "certbot timed out after 10 minutes"
-        output = f"$ {_redact(cmd)}\n{output}"
+            _issue_logged(cert_id, force, user)
+        finally:
+            lock.release()
 
-        if not ok:
-            db.execute("UPDATE certificates SET status='error', last_error=? WHERE id=?", (output[-4000:], cert_id))
-            msg = f"Certificate '{cert['name']}' ({cert['domains']}) failed to issue/renew"
-            db.log_event(cert["server_id"], "acme", "critical", msg)
-            alerts.send("critical", "Certificate renewal failed", msg + "\n" + output[-800:])
+    threading.Thread(target=run, daemon=True, name=f"certbot-{cert_id}").start()
+    return True
+
+
+def _issue_logged(cert_id, force, user):
+    try:
+        result = _issue(cert_id, force, user)
+    except Exception as e:  # never leave the log (or the certificate) stuck on "running"
+        log.exception("issue failed")
+        _log(cert_id, f"Internal error: {type(e).__name__}: {e}")
+        db.execute("UPDATE certificates SET status='error', last_error=? WHERE id=?", (str(e)[:4000], cert_id))
+        result = {"ok": False, "output": str(e)}
+    _log_end(cert_id, result["ok"])
+    return result
+
+
+def _issue(cert_id, force, user):
+    cert = db.one("SELECT * FROM certificates WHERE id=?", (cert_id,))
+    if not cert:
+        _log(cert_id, "Certificate not found")
+        return {"ok": False, "output": "Certificate not found"}
+    db.execute("UPDATE certificates SET status='running', last_attempt=? WHERE id=?", (time.time(), cert_id))
+    cmd = _certbot_cmd(cert, force=force)
+    _log(cert_id, f"{'Renewing' if force else 'Requesting'} '{cert['name']}' ({cert['domains'].replace(',', ', ')}) "
+                  f"for {user}")
+    _log(cert_id, f"$ {_redact(cmd)}")
+    ok, output = _run_certbot(cert_id, cmd)
+    output = f"$ {_redact(cmd)}\n{output}"
+
+    if not ok:
+        _log(cert_id, "\ncertbot failed. Nothing was changed in HAProxy.")
+        db.execute("UPDATE certificates SET status='error', last_error=? WHERE id=?", (output[-4000:], cert_id))
+        msg = f"Certificate '{cert['name']}' ({cert['domains']}) failed to issue/renew"
+        db.log_event(cert["server_id"], "acme", "critical", msg)
+        alerts.send("critical", "Certificate renewal failed", msg + "\n" + output[-800:])
+        return {"ok": False, "output": output}
+
+    full, _ = _live(cert)
+    with open(full, "rb") as f:
+        info = cert_info(f.read())
+    changed = info["fingerprint"] != (cert.get("deployed_fingerprint") or "")
+    db.execute("UPDATE certificates SET status='valid', last_error='', expires_at=?, issuer=? WHERE id=?",
+               (info["not_after"], info["issuer"], cert_id))
+    expires = datetime.datetime.fromtimestamp(info["not_after"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    _log(cert_id, f"\ncertbot finished. Certificate valid until {expires}, issued by {info['issuer']}.")
+    if changed:
+        server = db.one("SELECT name FROM servers WHERE id=?", (cert["server_id"],))
+        _log(cert_id, f"Installing it in HAProxy on {server['name'] if server else 'the target server'}…")
+        dok, detail = deploy(cert, user=user)
+        _log(cert_id, f"{'Installed' if dok else 'Install FAILED'}: {detail}")
+        output += f"\n\n{'Deployed' if dok else 'Deploy FAILED'}: {detail}"
+        if not dok:
+            db.execute("UPDATE certificates SET status='error', last_error=? WHERE id=?", (detail, cert_id))
+            db.log_event(cert["server_id"], "acme", "critical", f"Certificate '{cert['name']}': {detail}")
+            alerts.send("critical", "Certificate deploy failed", f"{cert['name']}: {detail}")
             return {"ok": False, "output": output}
-
-        full, _ = _live(cert)
-        with open(full, "rb") as f:
-            info = cert_info(f.read())
-        changed = info["fingerprint"] != (cert.get("deployed_fingerprint") or "")
-        db.execute("UPDATE certificates SET status='valid', last_error='', expires_at=?, issuer=? WHERE id=?",
-                   (info["not_after"], info["issuer"], cert_id))
-        if changed:
-            dok, detail = deploy(cert, user=user)
-            output += f"\n\n{'Deployed' if dok else 'Deploy FAILED'}: {detail}"
-            if not dok:
-                db.execute("UPDATE certificates SET status='error', last_error=? WHERE id=?", (detail, cert_id))
-                db.log_event(cert["server_id"], "acme", "critical", f"Certificate '{cert['name']}': {detail}")
-                alerts.send("critical", "Certificate deploy failed", f"{cert['name']}: {detail}")
-                return {"ok": False, "output": output}
-            days = int((info["not_after"] - time.time()) / 86400)
-            msg = f"Certificate '{cert['name']}' ({cert['domains']}) issued by {user}; valid {days} more days; {detail}"
-            db.log_event(cert["server_id"], "acme", "info", msg)
-            alerts.send("recovered", "Certificate renewed", msg)
-        else:
-            output += "\n\nCertificate not due for renewal; nothing to deploy."
-        return {"ok": True, "output": output}
+        days = int((info["not_after"] - time.time()) / 86400)
+        msg = f"Certificate '{cert['name']}' ({cert['domains']}) issued by {user}; valid {days} more days; {detail}"
+        db.log_event(cert["server_id"], "acme", "info", msg)
+        alerts.send("recovered", "Certificate renewed", msg)
+    else:
+        _log(cert_id, "Certificate not due for renewal; nothing to install.")
+        output += "\n\nCertificate not due for renewal; nothing to deploy."
+    return {"ok": True, "output": output}
 
 
 def renew_tick():

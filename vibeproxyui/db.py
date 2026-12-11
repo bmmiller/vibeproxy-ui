@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS certificates (
     last_error TEXT NOT NULL DEFAULT '',
     deployed_fingerprint TEXT NOT NULL DEFAULT '',
     deployed_at DOUBLE PRECISION,
+    last_log TEXT NOT NULL DEFAULT '',      -- full output of the last issue / renew run
     created_at DOUBLE PRECISION NOT NULL
 );
 
@@ -129,6 +130,11 @@ CREATE TABLE IF NOT EXISTS users (
     pw_hash TEXT NOT NULL
 );
 """
+
+# Columns added after a table first shipped (CREATE TABLE IF NOT EXISTS won't add them to an existing table).
+MIGRATIONS = [
+    "ALTER TABLE certificates ADD COLUMN IF NOT EXISTS last_log TEXT NOT NULL DEFAULT ''",
+]
 
 DEFAULT_SETTINGS = {
     "metrics_interval": "15",          # seconds between stats scrapes
@@ -215,6 +221,8 @@ def init():
     with tx() as c:
         c.execute("SELECT pg_advisory_xact_lock(724001)")  # only one instance migrates at a time
         c.conn.execute(SCHEMA)
+        for stmt in MIGRATIONS:
+            c.conn.execute(stmt)
         for k, v in DEFAULT_SETTINGS.items():
             c.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", (k, v))
 

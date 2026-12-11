@@ -273,6 +273,9 @@ defaults
    `/.well-known/acme-challenge/` to VibeProxyUI. VibeProxyUI then writes `certs/<name>.pem` (full chain + key),
    gives it to the container's `haproxy` user, and loads it into HAProxy live through the Runtime API.
    If that isn't possible (no runtime socket, or the cert folder isn't used by a `bind`), it validates and reloads instead.
+   certbot runs in the background, and the Certificates page shows its output live as it runs, including the
+   install step. **Log** shows the last run of a certificate (also after a restart), and a renewal started by the
+   Cert renewal service appears there while it runs.
 4. The **Cert renewal** service renews certificates when they have fewer than 30 days left. Failures send an alert
    and retry every 6 hours. Prometheus gets `vibeproxyui_certificate_expiry_timestamp_seconds`.
 

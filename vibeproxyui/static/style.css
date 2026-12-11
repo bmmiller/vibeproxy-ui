@@ -158,3 +158,8 @@ label.radio { flex-direction: row; align-items: flex-start; gap: 10px; color: va
 label.radio > span { display: flex; flex-direction: column; gap: 2px; }
 label.radio input { margin-top: 3px; accent-color: var(--accent); }
 .sticky-actions { position: sticky; bottom: 0; background: var(--bg); padding: 12px 0; margin-top: 16px; border-top: 1px solid var(--line); justify-content: flex-end; z-index: 5; }
+
+/* certbot live log */
+pre.log-out { max-height: 460px; min-height: 120px; overflow: auto; margin-top: 12px; padding: 8px 0; }
+pre.log-out span { display: block; padding: 0 12px; white-space: pre-wrap; word-break: break-word; }
+.log-cmd { color: var(--muted); } .log-step { color: var(--cyan); } .log-good { color: var(--green); } .log-bad { color: var(--red); }
