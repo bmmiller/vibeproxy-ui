@@ -369,7 +369,7 @@ DATABASE_URL=postgresql://haproxyui:secret@localhost:5432/haproxyui python -m ha
 
 ## Upgrading from VibeProxyUI
 
-HAProxyUI was called VibeProxyUI up to release 2026.12.1. The image moved to `ghcr.io/bmmiller/haproxy-ui`, and the
+HAProxyUI was called VibeProxyUI up to release 2026.12.2. The image moved to `ghcr.io/bmmiller/haproxy-ui`, and the
 compose file's names changed with it: the database and its user (`vibeproxyui` → `haproxyui`), the data volume
 (`vibeproxyui-data` → `haproxyui-data`), the network and its bridge (`vibeproxy-ui` / `vibeproxyui0` →
 `haproxy-ui` / `haproxyui0`), the containers (`0-vibeproxyui*` → `0-haproxyui*`) and the settings
