@@ -293,8 +293,9 @@ async function sectionEditor(s, token, kind, name) {
     </div></fieldset>`;
   if (kind === "backend") html += `
     <fieldset><legend>Server list</legend><div id="servers"></div>
-      <p class="hint"><b>backup</b> servers only get traffic when every active one is down; <b>disabled</b> ones get none. <b>SSL</b> encrypts traffic to the server
-        (adds <span class="mono">verify none</span>, as pfSense does, unless you set <span class="mono">verify</span> yourself). <b>SSL checks</b> runs health checks over SSL.</p></fieldset>
+      <p class="hint"><b>backup</b> servers only get traffic when every active one is down; <b>disabled</b> ones get none. <b>Encrypt (SSL)</b> encrypts traffic to the server
+        (adds <span class="mono">verify none</span>, as pfSense does, unless you set <span class="mono">verify</span> yourself). <b>SSL checks</b> runs health checks over SSL;
+        encrypted servers already get them. Whether servers are checked at all is the <b>Health check method</b> under Health checking.</p></fieldset>
     <fieldset><legend>Load balancing (when several servers are defined)</legend><div id="balance"></div></fieldset>`;
 
   html += `<fieldset><legend>${kind === "backend" ? "Access control lists and actions" : "Access control lists and actions"}</legend>
@@ -318,8 +319,8 @@ async function sectionEditor(s, token, kind, name) {
       ${txt("retries", "Retries", { ph: "3", hint: "Connection attempts after a failure, possibly on another server." })}
     </div></fieldset>
     <fieldset><legend>Health checking</legend><div class="form-grid">
-      <label>Health check method<select id="hc-method"><option value="basic">Basic (TCP connect)</option><option value="http">HTTP</option><option value="ssl">SSL hello</option></select>
-        <span class="hint">Servers with <b>Check</b> ticked are tested this way.</span></label>
+      <label>Health check method<select id="hc-method"><option value="none">None</option><option value="basic">Basic (TCP connect)</option><option value="http">HTTP</option><option value="ssl">SSL hello</option></select>
+        <span class="hint">How every server in this backend is tested (<span class="mono">check</span> on each server). None = never marked down.</span></label>
       <label id="hc-http-wrap">HTTP check<input id="hc-http" placeholder="GET /health" value="${esc(m.httpchk || "")}"><span class="hint">Method and URI, e.g. <span class="mono">GET /health</span>. Blank = OPTIONS /.</span></label>
       <label>Check frequency<input id="hc-inter" placeholder="2s"><span class="hint">Time between checks (<span class="mono">inter</span>). Blank = 2s.</span></label>
       ${txt("timeout_check", "Check timeout", { ph: "", hint: "Blank = the connect/server timeouts." })}
@@ -432,12 +433,11 @@ async function sectionEditor(s, token, kind, name) {
       { key: "name", label: "Name", ph: "web1", width: "13%" },
       { key: "address", label: "Address", ph: "192.168.1.20", width: "17%" },
       { key: "port", label: "Port", ph: "80", width: "8%" },
-      { key: "ssl", label: "SSL", type: "check", width: "44px", onChange: (it) => { if (it.ssl && !/(^|\s)verify\s/.test(it.options || "")) { it.options = ((it.options || "") + " verify none").trim(); return true; } } },
+      { key: "ssl", label: "Encrypt (SSL)", type: "check", width: "84px", onChange: (it) => { if (it.ssl && !/(^|\s)verify\s/.test(it.options || "")) { it.options = ((it.options || "") + " verify none").trim(); return true; } } },
       { key: "check_ssl", label: "SSL checks", type: "check", width: "70px" },
-      { key: "check", label: "Check", type: "check", width: "52px" },
       { key: "weight", label: "Weight", ph: "1", width: "64px" },
       { key: "options", label: "Other options", ph: "inter 3s fall 2 rise 2" },
-    ], m.server, "Add server", () => ({ mode: "active", name: "", address: "", port: "", ssl: false, check_ssl: false, check: true, weight: "", options: "" }));
+    ], m.server, "Add server", () => ({ mode: "active", name: "", address: "", port: "", ssl: false, check_ssl: false, check: $("#hc-method").value !== "none", weight: "", options: "" }));
 
     // Balance radios
     const cur = (m.balance || "").split(/\s+/)[0];
@@ -462,7 +462,12 @@ async function sectionEditor(s, token, kind, name) {
     syncBal();
 
     // Health check method + frequency (inter on default-server)
-    const method = m.httpchk != null ? "http" : m.ssl_hello_chk ? "ssl" : "basic";
+    // pfSense sets health checks per backend: "check" goes on every server. Servers checked differently
+    // in haproxy.cfg keep their own setting until another method is picked.
+    const checked = m.server.filter((sv) => sv.check).length;
+    const mixed = checked > 0 && checked < m.server.length;
+    if (mixed) $("#hc-method").insertAdjacentHTML("afterbegin", `<option value="mixed">Some servers only (${checked} of ${m.server.length}, kept as they are)</option>`);
+    const method = mixed ? "mixed" : m.server.length && !checked ? "none" : m.httpchk != null ? "http" : m.ssl_hello_chk ? "ssl" : "basic";
     $("#hc-method").value = method;
     const ds = (m.default_server || "").split(/\s+/).filter(Boolean);
     const di = ds.indexOf("inter");
@@ -472,6 +477,8 @@ async function sectionEditor(s, token, kind, name) {
       $("#hc-http-wrap").classList.toggle("hidden", mth !== "http");
       m.httpchk = mth === "http" ? $("#hc-http").value.trim() : null;
       m.ssl_hello_chk = mth === "ssl";
+      if (mth !== "mixed") m.server.forEach((sv) => { sv.check = mth !== "none"; });
+      $("#hc-inter").closest("label").classList.toggle("hidden", mth === "none");
       const words = (m.default_server || "").split(/\s+/).filter(Boolean);
       const i = words.indexOf("inter");
       if (i >= 0) words.splice(i, 2);
@@ -525,6 +532,7 @@ async function sectionEditor(s, token, kind, name) {
     const out = JSON.parse(JSON.stringify(m));
     out.acl = acls.map(aclFromForm);
     out.action = actions.map(actionFromForm);
+    if (kind === "backend" && $("#hc-method").value !== "mixed") out.server.forEach((sv) => { sv.check = $("#hc-method").value !== "none"; });
     if (kind !== "backend") out.certificates = [certMain(), ...moreCerts.map((c) => c.path)].filter(Boolean);
     if (kind !== "backend" && !$("#ssl-use").checked)   // offloading off: no certificates or certificate settings
       Object.assign(out, { certificates: [], cert_acl_cn: false, cert_acl_san: false, cert_acl_more_cn: false,

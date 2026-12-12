@@ -196,8 +196,8 @@ modelled on the pfSense HAProxy package:
   Lua actions and services, header add / set / delete / replace, set method / path / query / uri / status, for
   `http-request`, `http-response` and `http-after-response`, plus `tcp-request` / `tcp-response` accept, reject
   and close; *Custom* takes any other rule) with their ACL conditions, default backend, error files and common options.
-- **Backend:** server list (active / backup / disabled, SSL, SSL checks, health check, weight), load balancing
-  algorithm, timeouts and retries, health check method and frequency, cookie and stick-table persistence, ACLs and actions.
+- **Backend:** server list (active / backup / disabled, Encrypt (SSL), SSL checks, weight), load balancing
+  algorithm, timeouts and retries, health checking for all servers (method or None, frequency), cookie and stick-table persistence, ACLs and actions.
 - **Shared frontend:** a site that shares another frontend's IP:port, like pfSense's shared frontends. Its ACLs
   and actions are stored inside the primary frontend as a marked block:
 
