@@ -123,7 +123,7 @@ async function tabSections(s, token, sub) {
 
 // ----------------------------------------------------- editable tables ----
 // cols: [{key, label, type: text|number|check|select, options: [[value,label]], ph, width, hidden(item)}]
-function rowsHtml(id, cols, items, addLabel) {
+function rowsHtml(id, cols, items, addLabel, opts = {}) {
   const cell = (c, it, i) => {
     if (c.hidden && c.hidden(it)) return `<td></td>`;
     const v = it[c.key], type = typeof c.type === "function" ? c.type(it) : c.type;
@@ -135,17 +135,22 @@ function rowsHtml(id, cols, items, addLabel) {
     const ph = typeof c.ph === "function" ? c.ph(it) : c.ph || "";
     return `<td><input data-r="${i}" data-k="${c.key}" value="${esc(val(v))}" placeholder="${esc(ph)}" ${c.type === "number" ? `inputmode="numeric"` : ""}></td>`;
   };
-  return `<div class="table-wrap"><table class="rows" id="${id}"><thead><tr>${cols.map((c) => `<th style="${c.width ? `width:${c.width}` : ""}">${c.label}</th>`).join("")}<th style="width:92px"></th></tr></thead><tbody>
+  return `<div class="table-wrap"><table class="rows" id="${id}"><thead><tr>${cols.map((c) => `<th style="${c.width ? `width:${c.width}` : ""}">${c.label}</th>`).join("")}<th style="width:${opts.confirm ? 124 : 92}px"></th></tr></thead><tbody>
     ${items.map((it, i) => `<tr>${cols.map((c) => cell(c, it, i)).join("")}<td class="num" style="white-space:nowrap">
-      <button type="button" class="btn small ghost" data-up="${i}" title="Move up" ${i ? "" : "disabled"}>↑</button><button type="button" class="btn small ghost" data-down="${i}" title="Move down" ${i < items.length - 1 ? "" : "disabled"}>↓</button><button type="button" class="btn small ghost danger" data-del="${i}" title="Remove">✕</button></td></tr>`).join("")
+      ${opts.confirm ? `<button type="button" class="btn small row-ok ${opts.dirty && opts.dirty(it, i) ? "dirty" : ""}" data-ok="${i}" title="${esc(opts.confirmTitle || "Apply")}">✓</button>` : ""}<button type="button" class="btn small ghost" data-up="${i}" title="Move up" ${i ? "" : "disabled"}>↑</button><button type="button" class="btn small ghost" data-down="${i}" title="Move down" ${i < items.length - 1 ? "" : "disabled"}>↓</button><button type="button" class="btn small ghost danger" data-del="${i}" title="Remove">✕</button></td></tr>`).join("")
     || `<tr><td colspan="${cols.length + 1}" class="muted">None</td></tr>`}
     </tbody></table></div><button type="button" class="btn small" data-add="${id}" style="margin-top:6px">+ ${addLabel}</button>`;
 }
 
 // Draws a rows table into el and keeps items (an array, edited in place) in sync with it.
-function rowsTable(el, id, cols, items, addLabel, blank, onChange) {
+// opts.confirm(i): adds a ✓ button to each row, solid green once the row differs from how the editor opened.
+function rowsTable(el, id, cols, items, addLabel, blank, onChange, opts = {}) {
+  const orig = items.map((it) => JSON.stringify(it));
+  const dirty = (it, i) => JSON.stringify(it) !== orig[i];
+  const markDirty = () => $$("[data-ok]", el).forEach((b) => b.classList.toggle("dirty", dirty(items[+b.dataset.ok], +b.dataset.ok)));
   const draw = () => {
-    el.innerHTML = rowsHtml(id, cols, items, addLabel);
+    el.innerHTML = rowsHtml(id, cols, items, addLabel, opts.confirm ? { ...opts, dirty } : {});
+    if (opts.confirm) $$("[data-ok]", el).forEach((b) => b.onclick = () => opts.confirm(+b.dataset.ok));
     $$("[data-k]", el).forEach((inp) => {
       const ev = inp.type === "checkbox" || inp.tagName === "SELECT" ? "change" : "input";
       inp.addEventListener(ev, () => {
@@ -153,7 +158,7 @@ function rowsTable(el, id, cols, items, addLabel, blank, onChange) {
         it[inp.dataset.k] = inp.type === "checkbox" ? inp.checked : inp.value;
         const redraw = col.onChange && col.onChange(it, inp);
         if (onChange) onChange();
-        if (redraw) draw();
+        if (redraw) draw(); else markDirty();
       });
     });
     $$("[data-del]", el).forEach((b) => b.onclick = () => { items.splice(+b.dataset.del, 1); draw(); onChange && onChange(); });
@@ -233,6 +238,8 @@ async function sectionEditor(s, token, kind, name) {
   const backends = d.backends.map((b) => b.name);
   const title = { frontend: "frontend", backend: "backend", shared: "shared frontend" }[kind];
   const txt = (key, label, opts = {}) => `<label class="${opts.full ? "full" : ""}">${label}<input data-f="${key}" value="${esc(val(m[key]))}" placeholder="${esc(opts.ph || "")}">${opts.hint ? `<span class="hint">${opts.hint}</span>` : ""}</label>`;
+  // SSL offloading starts ticked when the section has certificates or (frontend) an SSL listen address
+  const useSsl = (m.certificates || []).length > 0 || (kind === "frontend" && (m.bind || []).some((b) => b.ssl));
   const chk = (key, label, hint) => `<label class="check full"><input type="checkbox" data-f="${key}" ${m[key] ? "checked" : ""}>${label}${hint ? `<span class="hint" style="margin-left:6px">${hint}</span>` : ""}</label>`;
   const sel = (key, label, options, hint) => `<label>${label}<select data-f="${key}">${options.map(([v, l]) => `<option value="${esc(v)}" ${val(m[key]) === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>${hint ? `<span class="hint">${hint}</span>` : ""}</label>`;
   const statusSel = `<label>Status<select data-f="disabled"><option value="" ${m.disabled ? "" : "selected"}>Active</option><option value="1" ${m.disabled ? "selected" : ""}>Disabled</option></select></label>`;
@@ -264,7 +271,9 @@ async function sectionEditor(s, token, kind, name) {
     <fieldset><legend>Listen addresses</legend><div id="binds"></div>
       <p class="hint">Address <span class="mono">*</span> listens on every IP of the host. <b>SSL</b> listen addresses use the certificates picked under SSL offloading.</p></fieldset>`;
   if (kind !== "backend") html += `
-    <fieldset><legend>SSL offloading</legend><div class="form-grid">
+    <fieldset><legend><label class="legend-check"><input type="checkbox" id="ssl-use" ${useSsl ? "checked" : ""}>SSL offloading</label></legend>
+      <p class="hint" id="ssl-off-note" style="margin:0"></p>
+      <div class="form-grid" id="ssl-body">
       <label>Certificate<select id="cert-main"></select>
         <span class="hint">${kind === "shared" ? "Added to the primary frontend's SSL listen addresses; HAProxy picks the certificate by SNI."
           : "A folder loads every certificate in it; HAProxy picks one by SNI. Shared frontends add their own certificates."}</span></label>
@@ -385,7 +394,12 @@ async function sectionEditor(s, token, kind, name) {
     certMain = () => selEl.value === "__other" ? other.value.trim() : selEl.value;
     setCertMain = (v) => { fill(v); certNote(); };
     certNote = () => {
-      const msgs = [];
+      const msgs = [], on = $("#ssl-use").checked;
+      $("#ssl-body").classList.toggle("hidden", !on);
+      const sslBinds = kind === "frontend" && (m.bind || []).some((b) => b.ssl);
+      $("#ssl-off-note").innerHTML = on ? "" : (sslBinds
+        ? `<span class="lvl-warning">A listen address has SSL ticked but there's no certificate: tick SSL offloading, or untick SSL on the listen addresses.</span>`
+        : `Tick to terminate HTTPS here with ${kind === "shared" ? "this site's" : "this frontend's"} certificates.`);
       const fe = kind === "shared" ? d.frontends.find((f) => f.name === m.primary) : m;
       const ssl = fe && (fe.bind || []).some((b) => b.ssl);
       const any = certMain() || moreCerts.some((c) => c.path);
@@ -403,6 +417,8 @@ async function sectionEditor(s, token, kind, name) {
     fill((m.certificates || [])[0] || "");
     selEl.addEventListener("change", () => { $("#cert-other-wrap").classList.toggle("hidden", selEl.value !== "__other"); certNote(); });
     other.addEventListener("input", certNote);
+    $("#ssl-use").addEventListener("change", certNote);
+    if (kind === "frontend") $("#binds").addEventListener("change", certNote);
     rowsTable($("#cert-more"), "cert-rows", [{ key: "path", label: "Certificate", type: "select", options: certOpts }],
       moreCerts, "Add certificate", () => ({ path: "" }), certNote);
     $$("[data-f=cert_acl_cn], [data-f=cert_acl_san], [data-f=cert_acl_more_cn], [data-f=cert_acl_more_san], [data-f=sni_filter], [data-f=ocsp], [data-f=ssl_options], [data-f=primary], [data-f=name]").forEach((i) => i.addEventListener(i.tagName === "INPUT" && i.type !== "checkbox" ? "input" : "change", certNote));
@@ -495,9 +511,10 @@ async function sectionEditor(s, token, kind, name) {
     syncStick(true);
   }
 
-  rowsTable($("#acls"), "acl-rows", aclCols(), acls, "Add ACL", () => ({ name: "", fetch: "hdr(host)", value: "", cs: false, not: false }));
+  const rowOk = { confirm: () => $("[data-go=save]").click(), confirmTitle: "Review and save (no reload)" };
+  rowsTable($("#acls"), "acl-rows", aclCols(), acls, "Add ACL", () => ({ name: "", fetch: "hdr(host)", value: "", cs: false, not: false }), null, rowOk);
   rowsTable($("#actions"), "act-rows", actionCols(backends, kind === "backend"), actions, "Add action",
-    () => ({ type: kind === "backend" ? "http-request set-header" : "use_backend", custom: "", params: "", condition: acls.length ? acls[acls.length - 1].name : "" }));
+    () => ({ type: kind === "backend" ? "http-request set-header" : "use_backend", custom: "", params: "", condition: acls.length ? acls[acls.length - 1].name : "" }), null, rowOk);
   if (kind !== "shared") rowsTable($("#errorfiles"), "err-rows", [
     { key: "code", label: "Status code", ph: "503", width: "120px" },
     { key: "file", label: "File", ph: "/usr/local/etc/haproxy/errors/503.http" },
@@ -509,6 +526,9 @@ async function sectionEditor(s, token, kind, name) {
     out.acl = acls.map(aclFromForm);
     out.action = actions.map(actionFromForm);
     if (kind !== "backend") out.certificates = [certMain(), ...moreCerts.map((c) => c.path)].filter(Boolean);
+    if (kind !== "backend" && !$("#ssl-use").checked)   // offloading off: no certificates or certificate settings
+      Object.assign(out, { certificates: [], cert_acl_cn: false, cert_acl_san: false, cert_acl_more_cn: false,
+                           cert_acl_more_san: false, sni_filter: "", ocsp: false, ssl_options: "" });
     return out;
   };
   const preview = (del) => api(`/api/servers/${s.id}/sections/preview`, { method: "POST", body: { kind, original: name, model: del ? null : model(), delete: !!del } });

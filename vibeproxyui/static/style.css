@@ -163,6 +163,11 @@ pre.diff span { display: block; padding: 0 12px; white-space: pre; }
 table.rows td { padding: 4px 6px; }
 table.rows input:not([type=checkbox]), table.rows select { width: 100%; padding: 6px 8px; font-size: 13px; }
 table.rows td.c { text-align: center; }
+table.rows .row-ok { color: var(--green); background: transparent; border-color: rgba(34,197,94,.45); font-weight: 700; margin-right: 2px; }
+table.rows .row-ok:hover { background: rgba(34,197,94,.15); border-color: var(--green); }
+table.rows .row-ok.dirty { color: #fff; background: var(--green); border-color: var(--green); }
+legend .legend-check { display: inline-flex; flex-direction: row; align-items: center; gap: 8px; color: #fff; font-size: 13.5px;
+  font-weight: 650; cursor: pointer; }
 tr.sub td { background: rgba(59,130,246,.04); }
 label.radio { flex-direction: row; align-items: flex-start; gap: 10px; color: var(--text); font-size: 13.5px; padding: 6px 0; }
 label.radio > span { display: flex; flex-direction: column; gap: 2px; }

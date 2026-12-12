@@ -211,7 +211,7 @@ modelled on the pfSense HAProxy package:
       default_backend app
   ```
 
-**SSL offloading** works per frontend and per shared frontend, as in pfSense: pick a certificate (a single `.pem`
+**SSL offloading** works per frontend and per shared frontend, as in pfSense: tick the SSL offloading checkbox in the section heading (unticked, the site has no certificates), then pick a certificate (a single `.pem`
 or a whole folder; the list shows each certificate's name and expiry) and any additional certificates. Every SSL
 listen address of a frontend loads its own certificates plus those of its shared frontends (one `crt` each; a
 file already inside a loaded folder isn't added twice), and HAProxy picks one by SNI. **Add ACL for certificate
@@ -254,7 +254,8 @@ successful save. For example, to serve one certificate only for `protect.example
 them at random), turn the second one into a shared frontend of the first: one listener, with each site chosen
 by SNI and Host.
 
-A form only rewrites the lines whose value changed. Comments, blank lines and directives the form doesn't model
+The green ✓ on an ACL or action row saves the form (after the diff review) without reloading HAProxy; it turns
+solid green on rows you have changed. A form only rewrites the lines whose value changed. Comments, blank lines and directives the form doesn't model
 stay where they are; the form shows those under **Advanced**. Every save shows the diff first and goes through
 the same `haproxy -c` check, backup and reload as the Config tab, and it is recorded in the change log.
 Renaming a backend also updates the `use_backend` / `default_backend` lines that point at it. `listen` sections
