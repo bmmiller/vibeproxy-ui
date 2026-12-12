@@ -12,7 +12,7 @@ import time
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from starlette.concurrency import run_in_threadpool
@@ -149,9 +149,34 @@ app = FastAPI(title="VibeProxyUI", version=__version__, lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
+def _asset_version():
+    """Cache-busting token for /static links: the release version, or for a source build ("dev") a hash of the
+    static files, so browsers fetch new CSS / JS whenever either changes."""
+    if __version__ != "dev":
+        return __version__
+    h = hashlib.sha256()
+    for name in sorted(os.listdir(STATIC)):
+        if not os.path.isfile(os.path.join(STATIC, name)):
+            continue
+        with open(os.path.join(STATIC, name), "rb") as f:
+            h.update(name.encode() + b"\0" + f.read())
+    return h.hexdigest()[:12]
+
+
+_index_cache = {}
+
+
 @app.get("/")
 def index():
-    return FileResponse(os.path.join(STATIC, "index.html"))
+    """index.html with versioned asset links (style.css?v=…). The page itself is never cached, so a new version's
+    links are seen on the next load; the assets can then be cached until the version changes."""
+    v = _asset_version()
+    if v not in _index_cache:
+        with open(os.path.join(STATIC, "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        _index_cache.clear()
+        _index_cache[v] = re.sub(r'((?:href|src)="/static/[^"?]+\.(?:css|js))"', rf'\1?v={v}"', html)
+    return HTMLResponse(_index_cache[v], headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/healthz")
