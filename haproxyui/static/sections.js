@@ -243,7 +243,7 @@ async function sectionEditor(s, token, kind, name) {
   const chk = (key, label, hint) => `<label class="check full"><input type="checkbox" data-f="${key}" ${m[key] ? "checked" : ""}>${label}${hint ? `<span class="hint" style="margin-left:6px">${hint}</span>` : ""}</label>`;
   const sel = (key, label, options, hint) => `<label>${label}<select data-f="${key}">${options.map(([v, l]) => `<option value="${esc(v)}" ${val(m[key]) === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>${hint ? `<span class="hint">${hint}</span>` : ""}</label>`;
   const statusSel = `<label>Status<select data-f="disabled"><option value="" ${m.disabled ? "" : "selected"}>Active</option><option value="1" ${m.disabled ? "selected" : ""}>Disabled</option></select></label>`;
-  // Certificates HAProxy can load: folders the config uses plus VibeProxyUI's own folder, and the .pem files in them.
+  // Certificates HAProxy can load: folders the config uses plus HAProxyUI's own folder, and the .pem files in them.
   const folders = d.cert_folders || [];
   const certHome = (folders[0] || {}).path || CERT_DIR;
   const day = (t) => t ? new Date(t * 1000).toLocaleDateString() : "";
@@ -253,7 +253,7 @@ async function sectionEditor(s, token, kind, name) {
       opts.push([f.path, `All certificates in ${f.path} (${f.files.length})`]);
       f.files.forEach((c) => opts.push([c.path, `${c.path.split("/").pop()} — ${c.cn || (c.san || [])[0] || "no name"}${c.not_after ? `, expires ${day(c.not_after)}` : ""}${c.not_after && c.not_after * 1000 < Date.now() ? " (EXPIRED)" : ""}`]));
     });
-    (m.certificates || []).forEach((p) => { if (p && !opts.some((o) => o[0] === p)) opts.push([p, `${p} (not readable by VibeProxyUI)`]); });
+    (m.certificates || []).forEach((p) => { if (p && !opts.some((o) => o[0] === p)) opts.push([p, `${p} (not readable by HAProxyUI)`]); });
     return opts;
   };
   const modeSel = sel("mode", "Mode", [["", "Inherit from defaults"], ["http", "http (layer 7)"], ["tcp", "tcp (layer 4)"]]);

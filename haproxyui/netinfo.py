@@ -13,7 +13,7 @@ from . import remote
 
 PROC_CMD = "cat /proc/net/route; echo @@; cat /proc/net/fib_trie; echo @@; cat /proc/net/if_inet6"
 # Interfaces Docker creates; listed, but marked as internal rather than LAN.
-DOCKER_IFACE = re.compile(r"^(docker\d*|br-[0-9a-f]+|veth.*|vibeproxyui\d*|cni\d*|flannel.*|cali.*|vxlan.*)$")
+DOCKER_IFACE = re.compile(r"^(docker\d*|br-[0-9a-f]+|veth.*|haproxyui\d*|cni\d*|flannel.*|cali.*|vxlan.*)$")
 WILDCARD_V4 = {"", "*", "0.0.0.0"}
 WILDCARD_V6 = {"::"}
 

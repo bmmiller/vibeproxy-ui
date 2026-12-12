@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import alerts, certs, db, haproxy, remote
 
-log = logging.getLogger("vibeproxyui.services")
+log = logging.getLogger("haproxyui.services")
 
 # Latest stats snapshot per server id: {"ts":..., "rows":[...], "error": str|None}
 LATEST = {}
@@ -149,7 +149,7 @@ def checker_tick():
 # -------------------------------------------------------------- autostart ----
 
 STARTED_AT = time.time()
-AUTOSTART_GRACE = float(__import__("os").environ.get("VIBEPROXYUI_AUTOSTART_GRACE", "60"))
+AUTOSTART_GRACE = float(__import__("os").environ.get("HAPROXYUI_AUTOSTART_GRACE", "60"))
 _autostart = {}  # server_id -> {"attempts": int, "gave_up_at": float|None, "down_since": float|None}
 
 

@@ -18,18 +18,18 @@ of ACLs and actions inside its primary frontend:
 
 Certificates are picked per frontend and per shared frontend, as in pfSense's SSL offloading. A frontend's
 SSL binds load its own certificates plus those of its shared frontends (`crt` for each). A shared frontend
-records its certificates as `# vibeproxyui-certificate: <path>` lines in its block. "Add ACL for certificate
+records its certificates as `# haproxyui-certificate: <path>` lines in its block. "Add ACL for certificate
 CommonName / Subject Alternative Names" generates `acl aclcrt_<name> …` lines matching the certificate's host
-names (recorded as `# vibeproxyui-certificate-acl: cn san`) and ANDs aclcrt_<name> into that site's actions.
+names (recorded as `# haproxyui-certificate-acl: cn san`) and ANDs aclcrt_<name> into that site's actions.
 
 pfSense's per-site SNI filter, OCSP and certificate SSL options need a crt-list file: once any site of a frontend
 uses them, its SSL binds load `crt-list <config dir>/crt-lists/<frontend>-<hash>.crtlist` instead of `crt`
 options. The file is generated from the sites' certificates (folders expanded into their files) and written
-next to haproxy.cfg when the config is saved; `# vibeproxyui-folder:` lines in it let a certificate deployed into
-such a folder later be appended. The settings are recorded as `# vibeproxyui-certificate-sni:` /
-`-ocsp:` / `-ssl-options:` lines, and the frontend's own certificates as `# vibeproxyui-certificate:` lines.
+next to haproxy.cfg when the config is saved; `# haproxyui-folder:` lines in it let a certificate deployed into
+such a folder later be appended. The settings are recorded as `# haproxyui-certificate-sni:` /
+`-ocsp:` / `-ssl-options:` lines, and the frontend's own certificates as `# haproxyui-certificate:` lines.
 
-An ACL's "Not" (pfSense) is recorded as `# vibeproxyui-acl-not: <names>` and written as !name wherever that
+An ACL's "Not" (pfSense) is recorded as `# haproxyui-acl-not: <names>` and written as !name wherever that
 site's actions use the ACL.
 """
 import hashlib
@@ -45,22 +45,28 @@ SHARED_END = re.compile(r"^#\s*end shared-frontend:\s*(\S+)\s*$")
 
 # Scalar fields: key -> (directive words, value type).
 #   flag = the bare directive, word = one word, rest = rest of the line, optrest = flag with optional arguments
-#   meta = a "# vibeproxyui-…:" comment line that records a form setting HAProxy has no directive for
+#   meta = a "# haproxyui-…:" comment line that records a form setting HAProxy has no directive for
 _COMMON = {
     "description": (["description"], "rest"),
     "disabled": (["disabled"], "flag"),
     "mode": (["mode"], "word"),
 }
-CERT_ACL_META = "# vibeproxyui-certificate-acl:"
-CERT_META = "# vibeproxyui-certificate:"
-CERT_SNI_META = "# vibeproxyui-certificate-sni:"
-CERT_OCSP_META = "# vibeproxyui-certificate-ocsp:"
-CERT_SSL_META = "# vibeproxyui-certificate-ssl-options:"
-ACL_NOT_META = "# vibeproxyui-acl-not:"
+CERT_ACL_META = "# haproxyui-certificate-acl:"
+CERT_META = "# haproxyui-certificate:"
+CERT_SNI_META = "# haproxyui-certificate-sni:"
+CERT_OCSP_META = "# haproxyui-certificate-ocsp:"
+CERT_SSL_META = "# haproxyui-certificate-ssl-options:"
+ACL_NOT_META = "# haproxyui-acl-not:"
 CERT_ACL_PREFIX = "aclcrt_"
 HOST_FETCH = "req.hdr(host),field(1,:)"
-CRTLIST_MARK = "# vibeproxyui crt-list"
-FOLDER_MARK = "# vibeproxyui-folder:"
+CRTLIST_MARK = "# haproxyui crt-list"
+# Before the rename to HAProxyUI these comments said "vibeproxyui": still read, rewritten when the section is saved.
+LEGACY_META = "# vibeproxyui-"
+
+
+def _legacy(text):
+    return "# haproxyui-" + text[len(LEGACY_META):] if text.startswith(LEGACY_META) else text
+FOLDER_MARK = "# haproxyui-folder:"
 _SITE = {
     "cert_acl": ([CERT_ACL_META], "meta"),
     "cert_sni": ([CERT_SNI_META], "meta"),
@@ -260,7 +266,7 @@ def _parse_action(kind, words):
 
 def _classify(kind, line):
     """(key, value) for a line the form models, or None for an "other" line."""
-    text = line.strip()
+    text = _legacy(line.strip())
     for key, (head, typ) in SCALARS[kind].items():
         if typ == "meta" and text.startswith(head[0]):
             return key, text[len(head[0]):].strip()
@@ -485,7 +491,7 @@ def _plan(kind, lines, positions, model, indent):
         pos = next((i for i, c in cls.items() if c and c[0] == key), None)
         new = _render_scalar(kind, key, model.get(key))
         if pos is not None:
-            if _render_scalar(kind, key, cls[pos][1]) != new:
+            if _render_scalar(kind, key, cls[pos][1]) != new or lines[pos].strip().startswith(LEGACY_META):
                 comment = "" if SCALARS[kind][key][1] == "meta" else _split_comment(lines[pos])[1]
                 out[pos] = [indent + new + (f" {comment}" if comment else "")] if new else []
         elif new:
@@ -496,7 +502,7 @@ def _plan(kind, lines, positions, model, indent):
         items = model.get(key) or []
         for n, pos in enumerate(found):
             if n < len(items):
-                if not _same(cls[pos][1], items[n]):
+                if not _same(cls[pos][1], items[n]) or lines[pos].strip().startswith(LEGACY_META):
                     out[pos] = [indent + _render_item(key, items[n])]
             else:
                 out[pos] = []
@@ -703,7 +709,7 @@ def _shared_certs(lines, start, body_end):
 
 
 def _own_certs(lines, start, body_end):
-    """A frontend's own certificates: its `# vibeproxyui-certificate:` lines if it has them, else the first
+    """A frontend's own certificates: its `# haproxyui-certificate:` lines if it has them, else the first
     SSL bind's crt paths minus its shared frontends' ones."""
     blocks = _blocks(lines, start, body_end)
     own = _own_positions(lines, start, body_end, blocks)
@@ -741,7 +747,7 @@ def _crt_list(frontend, sites, certinfo):
             if p.endswith("/"):
                 files = sorted(k for k in certinfo if posixpath.dirname(k) == p.rstrip("/"))
                 if not files:
-                    raise LiveError(f"No certificates found in {p}: VibeProxyUI couldn't list that folder")
+                    raise LiveError(f"No certificates found in {p}: HAProxyUI couldn't list that folder")
                 folders.append(f"{FOLDER_MARK} {p}{tail(opts, sni)}")
             else:
                 files = [p]
@@ -798,7 +804,7 @@ def _host_names(paths, certinfo, cn, san):
     for p in paths:
         infos = [v for k, v in certinfo.items() if k == p or (p.endswith("/") and posixpath.dirname(k) == p.rstrip("/"))]
         if not infos:
-            raise LiveError(f"Can't read the host names in {p}: VibeProxyUI couldn't read that certificate")
+            raise LiveError(f"Can't read the host names in {p}: HAProxyUI couldn't read that certificate")
         for info in infos:
             if cn and info.get("cn"):
                 hosts.append(info["cn"])

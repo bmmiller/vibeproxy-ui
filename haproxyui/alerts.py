@@ -8,7 +8,7 @@ import httpx
 
 from . import db
 
-log = logging.getLogger("vibeproxyui.alerts")
+log = logging.getLogger("haproxyui.alerts")
 
 ICONS = {"info": "ℹ️", "warning": "⚠️", "critical": "🔴", "recovered": "✅"}
 
@@ -16,7 +16,7 @@ ICONS = {"info": "ℹ️", "warning": "⚠️", "critical": "🔴", "recovered":
 def send(level, title, message, server_name=None):
     """Send an alert to every configured channel. Returns list of (channel, ok, detail)."""
     s = db.get_settings()
-    text = f"{ICONS.get(level, '')} [VibeProxyUI] {title}\n{message}"
+    text = f"{ICONS.get(level, '')} [HAProxyUI] {title}\n{message}"
     results = []
 
     if s.get("alert_slack_webhook"):
@@ -28,12 +28,12 @@ def send(level, title, message, server_name=None):
 
     if s.get("alert_webhook_url"):
         results.append(_post("webhook", s["alert_webhook_url"], {
-            "source": "vibeproxyui", "level": level, "title": title, "message": message,
+            "source": "haproxyui", "level": level, "title": title, "message": message,
             "server": server_name, "ts": time.time(),
         }))
 
     if s.get("alert_smtp_host") and s.get("alert_smtp_to"):
-        results.append(_email(s, f"[VibeProxyUI] {title}", f"{message}\n"))
+        results.append(_email(s, f"[HAProxyUI] {title}", f"{message}\n"))
 
     for ch, ok, detail in results:
         if not ok:
@@ -53,7 +53,7 @@ def _email(s, subject, body):
     try:
         msg = EmailMessage()
         msg["Subject"] = subject
-        msg["From"] = s.get("alert_smtp_from") or s.get("alert_smtp_user") or "vibeproxyui@localhost"
+        msg["From"] = s.get("alert_smtp_from") or s.get("alert_smtp_user") or "haproxyui@localhost"
         msg["To"] = s["alert_smtp_to"]
         msg.set_content(body)
         port = int(s.get("alert_smtp_port") or 587)

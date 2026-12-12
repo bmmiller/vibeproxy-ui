@@ -1,4 +1,4 @@
-"""PostgreSQL storage for VibeProxyUI.
+"""PostgreSQL storage for HAProxyUI.
 
 Configure with DATABASE_URL (postgresql://user:pass@host:5432/db) or the libpq PG* environment variables.
 SQL in the app uses `?` placeholders; they are translated to psycopg's `%s` here.
@@ -11,12 +11,12 @@ from contextlib import contextmanager
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-log = logging.getLogger("vibeproxyui.db")
+log = logging.getLogger("haproxyui.db")
 
 # Either a URL, or (when empty) the standard libpq variables PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE.
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 # Files that aren't database rows (certbot account + certificates, ACME challenge files).
-DATA_DIR = os.environ.get("VIBEPROXYUI_DATA_DIR", os.path.join(os.path.dirname(__file__), "..", "data"))
+DATA_DIR = os.environ.get("HAPROXYUI_DATA_DIR", os.path.join(os.path.dirname(__file__), "..", "data"))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS servers (
@@ -174,7 +174,7 @@ _pool = None
 def pool():
     global _pool
     if _pool is None:
-        _pool = ConnectionPool(DATABASE_URL, min_size=1, max_size=int(os.environ.get("VIBEPROXYUI_DB_POOL", "10")),
+        _pool = ConnectionPool(DATABASE_URL, min_size=1, max_size=int(os.environ.get("HAPROXYUI_DB_POOL", "10")),
                                kwargs={"row_factory": dict_row}, open=True, timeout=30)
     return _pool
 

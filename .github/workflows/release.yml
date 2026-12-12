@@ -1,12 +1,12 @@
-# Publishing a GitHub release builds the VibeProxyUI image and pushes it to GitHub Container Registry.
+# Publishing a GitHub release builds the HAProxyUI image and pushes it to GitHub Container Registry.
 #
 # Versions are YYYY.M.N: year, month (1–12, no leading zero), and the release number within that month.
 #
-#   release 2027.1.1       → ghcr.io/bmmiller/vibeproxy-ui:2027.1.1, :2027.1 and :latest
-#   release 2026.12.1      → ghcr.io/bmmiller/vibeproxy-ui:2026.12.1, :2026.12 and :latest
-#   release 2026.12.2-rc.1 → ghcr.io/bmmiller/vibeproxy-ui:2026.12.2-rc.1 only (pre-releases don't move the other tags)
+#   release 2027.1.1       → ghcr.io/bmmiller/haproxy-ui:2027.1.1, :2027.1 and :latest
+#   release 2026.12.1      → ghcr.io/bmmiller/haproxy-ui:2026.12.1, :2026.12 and :latest
+#   release 2026.12.2-rc.1 → ghcr.io/bmmiller/haproxy-ui:2026.12.2-rc.1 only (pre-releases don't move the other tags)
 #
-# A leading "v" on the tag is accepted and dropped. The version is baked into the image (VIBEPROXYUI_VERSION)
+# A leading "v" on the tag is accepted and dropped. The version is baked into the image (HAPROXYUI_VERSION)
 # and shown in the UI, /healthz and /metrics.
 name: Release image
 
@@ -45,7 +45,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/vibeproxy-ui
+          images: ghcr.io/${{ github.repository_owner }}/haproxy-ui
           tags: |
             type=raw,value=${{ steps.ver.outputs.version }}
             type=raw,value=${{ steps.ver.outputs.month }},enable=${{ steps.ver.outputs.final == 'true' }}

@@ -9,7 +9,7 @@ data/
 haproxy/certs/
 haproxy/*.bak
 haproxy/.*.prev
-haproxy/*.vibeproxyui.tmp
+haproxy/*.haproxyui.tmp
 haproxy/server-state
 haproxy/server-state.tmp
 .env

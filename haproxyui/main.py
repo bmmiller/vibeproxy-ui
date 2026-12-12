@@ -1,4 +1,4 @@
-"""VibeProxyUI web app: a free, self-hosted HAProxy management panel."""
+"""HAProxyUI web app: a free, self-hosted HAProxy management panel."""
 import asyncio
 import hashlib
 import hmac
@@ -19,13 +19,13 @@ from starlette.concurrency import run_in_threadpool
 
 from . import __version__, alerts, certs, changes, db, haproxy, live, netinfo, remote, sections, services
 
-logging.basicConfig(level=os.environ.get("VIBEPROXYUI_LOG_LEVEL", "INFO"),
+logging.basicConfig(level=os.environ.get("HAPROXYUI_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("vibeproxyui")
+log = logging.getLogger("haproxyui")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 STATIC = os.path.join(os.path.dirname(__file__), "static")
-SESSION_COOKIE = "vibeproxyui_session"
+SESSION_COOKIE = "haproxyui_session"
 SESSION_MAX_AGE = 7 * 86400
 
 SERVER_FIELDS = ["name", "host", "ssh_port", "ssh_user", "ssh_key_path", "ssh_password", "use_sudo",
@@ -51,7 +51,7 @@ def check_pw(pw, stored):
 
 
 def _secret_key():
-    env = os.environ.get("VIBEPROXYUI_SECRET")
+    env = os.environ.get("HAPROXYUI_SECRET")
     if env:
         return env
     row = db.one("SELECT value FROM settings WHERE key='_secret_key'")
@@ -64,11 +64,11 @@ def _secret_key():
 
 
 def _seed_server():
-    """First run: register a server from VIBEPROXYUI_SEED_* env vars (used by docker-compose)."""
-    name = os.environ.get("VIBEPROXYUI_SEED_NAME")
+    """First run: register a server from HAPROXYUI_SEED_* env vars (used by docker-compose)."""
+    name = os.environ.get("HAPROXYUI_SEED_NAME")
     if not name or db.one("SELECT id FROM servers"):
         return
-    env = lambda k, d="": os.environ.get(f"VIBEPROXYUI_SEED_{k}", d)
+    env = lambda k, d="": os.environ.get(f"HAPROXYUI_SEED_{k}", d)
     data = {
         "name": name, "host": env("HOST", "local"),
         "docker_container": env("DOCKER_CONTAINER"), "stats_url": env("STATS_URL"),
@@ -83,8 +83,8 @@ def _seed_server():
 
 def _ensure_default_config():
     """First run with an empty config volume: install the bundled haproxy.cfg so HAProxy can start."""
-    src = os.environ.get("VIBEPROXYUI_DEFAULT_CONFIG", "")
-    dest = os.environ.get("VIBEPROXYUI_SEED_CONFIG_PATH", "/usr/local/etc/haproxy/haproxy.cfg")
+    src = os.environ.get("HAPROXYUI_DEFAULT_CONFIG", "")
+    dest = os.environ.get("HAPROXYUI_SEED_CONFIG_PATH", "/usr/local/etc/haproxy/haproxy.cfg")
     if not src or not os.path.isfile(src) or not os.path.isdir(os.path.dirname(dest)) or os.path.exists(dest):
         return
     with open(src, "rb") as f:
@@ -98,9 +98,9 @@ def _ensure_default_config():
 def _ensure_admin():
     if db.one("SELECT username FROM users"):
         return
-    pw = os.environ.get("VIBEPROXYUI_ADMIN_PASSWORD") or secrets.token_urlsafe(12)
+    pw = os.environ.get("HAPROXYUI_ADMIN_PASSWORD") or secrets.token_urlsafe(12)
     db.execute("INSERT INTO users(username, pw_hash) VALUES (?, ?) ON CONFLICT (username) DO NOTHING", ("admin", hash_pw(pw)))
-    if not os.environ.get("VIBEPROXYUI_ADMIN_PASSWORD"):
+    if not os.environ.get("HAPROXYUI_ADMIN_PASSWORD"):
         banner = "=" * 60
         log.warning("\n%s\n  First run: created user 'admin' with password: %s\n  Change it under Settings.\n%s",
                     banner, pw, banner)
@@ -127,6 +127,9 @@ def require_user(request: Request):
 @asynccontextmanager
 async def lifespan(app):
     global serializer
+    old = sorted(k for k in os.environ if k.startswith("VIBEPROXYUI_"))
+    if old:   # settings from before the rename to HAProxyUI are ignored
+        log.warning("ignoring %s: rename them to HAPROXYUI_… (see README → Upgrading from VibeProxyUI)", ", ".join(old))
     db.init()
     serializer = URLSafeTimedSerializer(_secret_key(), salt="session")
     _ensure_admin()
@@ -136,16 +139,16 @@ async def lifespan(app):
     except OSError as e:
         log.warning("could not install default HAProxy config: %s", e)
     try:
-        certs.ensure_default_cert(os.environ.get("VIBEPROXYUI_DEFAULT_CERT_DIR", ""))
+        certs.ensure_default_cert(os.environ.get("HAPROXYUI_DEFAULT_CERT_DIR", ""))
     except OSError as e:
         log.warning("could not create fallback certificate: %s", e)
-    db.log_event(None, "system", "info", "VibeProxyUI started")
+    db.log_event(None, "system", "info", "HAProxyUI started")
     services.start_all()
     yield
     services.stop_all()
 
 
-app = FastAPI(title="VibeProxyUI", version=__version__, lifespan=lifespan)
+app = FastAPI(title="HAProxyUI", version=__version__, lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
@@ -547,7 +550,7 @@ async def save_config(server_id: int, request: Request, user=Depends(require_use
     what = str(body.get("summary") or "").strip()[:120]          # e.g. "Edited backend app" from the form editor
     base_sha = str(body.get("base_sha") or "")                   # the file the edit was made against, if known
     path = s["config_path"]
-    tmp = f"{path}.vibeproxyui.tmp"
+    tmp = f"{path}.haproxyui.tmp"
     files = _crt_list_files(s, body.get("files"))
 
     def work():
@@ -628,7 +631,7 @@ CRT_LIST_NAME = re.compile(r"^[A-Za-z0-9_.:-]+\.crtlist$")
 
 
 def _crt_list_files(s, files):
-    """The generated crt-list files a save may write: only *.crtlist in the crt-lists folder, made by VibeProxyUI."""
+    """The generated crt-list files a save may write: only *.crtlist in the crt-lists folder, made by HAProxyUI."""
     if not files:
         return {}
     if not isinstance(files, dict):
@@ -636,7 +639,7 @@ def _crt_list_files(s, files):
     out = {}
     for fp, text in files.items():
         if posixpath.dirname(fp) != _crt_list_dir(s) or not CRT_LIST_NAME.match(posixpath.basename(fp)):
-            raise HTTPException(400, f"Not a crt-list file VibeProxyUI writes: {fp}")
+            raise HTTPException(400, f"Not a crt-list file HAProxyUI writes: {fp}")
         if not isinstance(text, str) or len(text) > 1_000_000 or not text.startswith(sections.CRTLIST_MARK):
             raise HTTPException(400, f"Not a generated crt-list: {fp}")
         out[fp] = text
@@ -767,7 +770,7 @@ async def read_backup(server_id: int, path: str, user=Depends(require_user)):
 
 @app.get("/.well-known/acme-challenge/{token}", response_class=PlainTextResponse)
 def acme_challenge(token: str):
-    """HTTP-01 answers. HAProxy forwards this path from :80 to VibeProxyUI. No login (the CA calls it)."""
+    """HTTP-01 answers. HAProxy forwards this path from :80 to HAProxyUI. No login (the CA calls it)."""
     path = certs.challenge_path(token)
     if not path:
         raise HTTPException(404, "Not found")
@@ -942,7 +945,7 @@ async def put_settings(request: Request, user=Depends(require_user)):
 
 @app.post("/api/alerts/test")
 async def test_alert(user=Depends(require_user)):
-    res = await run_in_threadpool(alerts.send, "info", "Test alert", f"Test alert sent by {user} from VibeProxyUI.")
+    res = await run_in_threadpool(alerts.send, "info", "Test alert", f"Test alert sent by {user} from HAProxyUI.")
     return {"results": [{"channel": c, "ok": ok, "detail": d} for c, ok, d in res]}
 
 
@@ -970,22 +973,22 @@ def prometheus(request: Request):
         lines.append(f"# HELP {name} {help_}")
         lines.append(f"# TYPE {name} {typ}")
 
-    metric("vibeproxyui_build_info", "gauge", "VibeProxyUI version (always 1)")
-    lines.append(f'vibeproxyui_build_info{{version="{_label(__version__)}"}} 1')
+    metric("haproxyui_build_info", "gauge", "HAProxyUI version (always 1)")
+    lines.append(f'haproxyui_build_info{{version="{_label(__version__)}"}} 1')
 
     servers = {s["id"]: s for s in db.query("SELECT id, name FROM servers")}
     snaps = {sid: services.LATEST.get(sid) for sid in servers}
 
-    metric("vibeproxyui_stats_up", "gauge", "1 if the HAProxy stats source answered on the last poll")
+    metric("haproxyui_stats_up", "gauge", "1 if the HAProxy stats source answered on the last poll")
     for sid, s in servers.items():
         snap = snaps[sid]
-        lines.append(f'vibeproxyui_stats_up{{instance_name="{_label(s["name"])}"}} {0 if not snap or snap["error"] else 1}')
+        lines.append(f'haproxyui_stats_up{{instance_name="{_label(s["name"])}"}} {0 if not snap or snap["error"] else 1}')
 
-    metric("vibeproxyui_service_running", "gauge", "1 if the HAProxy service is running (auto start watchdog only)")
+    metric("haproxyui_service_running", "gauge", "1 if the HAProxy service is running (auto start watchdog only)")
     for sid, s in servers.items():
         st = services.autostart_status(sid)
         if st is not None:
-            lines.append(f'vibeproxyui_service_running{{instance_name="{_label(s["name"])}"}} {0 if st["down_since"] else 1}')
+            lines.append(f'haproxyui_service_running{{instance_name="{_label(s["name"])}"}} {0 if st["down_since"] else 1}')
 
     gauges = [("scur", "current_sessions", "gauge", "Current sessions"),
               ("qcur", "current_queue", "gauge", "Current queued requests"),
@@ -999,43 +1002,43 @@ def prometheus(request: Request):
               ("eresp", "response_errors_total", "counter", "Response errors"),
               ("chkfail", "check_failures_total", "counter", "Failed health checks")]
     for field, name, typ, help_ in gauges:
-        metric(f"vibeproxyui_{name}", typ, help_)
+        metric(f"haproxyui_{name}", typ, help_)
         for sid, s in servers.items():
             snap = snaps[sid]
             for r in (snap or {}).get("rows", []):
                 if r.get(field) is None:
                     continue
-                lines.append(f'vibeproxyui_{name}{{instance_name="{_label(s["name"])}",proxy="{_label(r["proxy"])}",'
+                lines.append(f'haproxyui_{name}{{instance_name="{_label(s["name"])}",proxy="{_label(r["proxy"])}",'
                              f'sv="{_label(r["svname"])}"}} {r[field]}')
 
-    metric("vibeproxyui_http_responses_total", "counter", "HTTP responses by class")
+    metric("haproxyui_http_responses_total", "counter", "HTTP responses by class")
     for sid, s in servers.items():
         for r in (snaps[sid] or {}).get("rows", []):
             for code in ("2xx", "4xx", "5xx"):
                 v = r.get(f"hrsp_{code}")
                 if v is not None:
-                    lines.append(f'vibeproxyui_http_responses_total{{instance_name="{_label(s["name"])}",'
+                    lines.append(f'haproxyui_http_responses_total{{instance_name="{_label(s["name"])}",'
                                  f'proxy="{_label(r["proxy"])}",sv="{_label(r["svname"])}",code="{code}"}} {v}')
 
-    metric("vibeproxyui_server_up", "gauge", "1 if the backend server / backend is UP (or OPEN)")
+    metric("haproxyui_server_up", "gauge", "1 if the backend server / backend is UP (or OPEN)")
     for sid, s in servers.items():
         for r in (snaps[sid] or {}).get("rows", []):
             if r["svname"] == "FRONTEND":
                 continue
             st = services.normalize_status(r["status"])
-            lines.append(f'vibeproxyui_server_up{{instance_name="{_label(s["name"])}",proxy="{_label(r["proxy"])}",'
+            lines.append(f'haproxyui_server_up{{instance_name="{_label(s["name"])}",proxy="{_label(r["proxy"])}",'
                          f'sv="{_label(r["svname"])}",status="{st}"}} {1 if st in ("UP", "OPEN", "NOCHECK") else 0}')
-    metric("vibeproxyui_certificate_expiry_timestamp_seconds", "gauge", "Unix time the ACME certificate expires")
+    metric("haproxyui_certificate_expiry_timestamp_seconds", "gauge", "Unix time the ACME certificate expires")
     for c in db.query("SELECT name, domains, expires_at FROM certificates WHERE expires_at IS NOT NULL"):
-        lines.append(f'vibeproxyui_certificate_expiry_timestamp_seconds{{cert="{_label(c["name"])}",'
+        lines.append(f'haproxyui_certificate_expiry_timestamp_seconds{{cert="{_label(c["name"])}",'
                      f'domains="{_label(c["domains"])}"}} {int(c["expires_at"])}')
     return "\n".join(lines) + "\n"
 
 
 def run():
     import uvicorn
-    uvicorn.run("vibeproxyui.main:app", host=os.environ.get("VIBEPROXYUI_HOST", "0.0.0.0"),
-                port=int(os.environ.get("VIBEPROXYUI_PORT", "8080")), proxy_headers=True)
+    uvicorn.run("haproxyui.main:app", host=os.environ.get("HAPROXYUI_HOST", "0.0.0.0"),
+                port=int(os.environ.get("HAPROXYUI_PORT", "8080")), proxy_headers=True)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 """Let's Encrypt / ACME certificates via certbot, deployed as HAProxy PEM bundles.
 
-HTTP-01: HAProxy forwards /.well-known/acme-challenge/ to VibeProxyUI, which serves the
+HTTP-01: HAProxy forwards /.well-known/acme-challenge/ to HAProxyUI, which serves the
          files certbot writes into ACME_WEBROOT.
 DNS-01:  Cloudflare API token (needed for wildcard certificates).
 """
@@ -22,12 +22,12 @@ from cryptography.x509.oid import NameOID
 
 from . import alerts, changes, db, live, remote
 
-log = logging.getLogger("vibeproxyui.certs")
+log = logging.getLogger("haproxyui.certs")
 
 DATA_DIR = os.path.abspath(db.DATA_DIR)
-LE_DIR = os.environ.get("VIBEPROXYUI_LE_DIR", os.path.join(DATA_DIR, "letsencrypt"))
-ACME_WEBROOT = os.environ.get("VIBEPROXYUI_ACME_WEBROOT", os.path.join(DATA_DIR, "acme-webroot"))
-CERTBOT = os.environ.get("VIBEPROXYUI_CERTBOT", "certbot")
+LE_DIR = os.environ.get("HAPROXYUI_LE_DIR", os.path.join(DATA_DIR, "letsencrypt"))
+ACME_WEBROOT = os.environ.get("HAPROXYUI_ACME_WEBROOT", os.path.join(DATA_DIR, "acme-webroot"))
+CERTBOT = os.environ.get("HAPROXYUI_CERTBOT", "certbot")
 
 ACME_SERVERS = {
     "letsencrypt": "https://acme-v02.api.letsencrypt.org/directory",
@@ -110,7 +110,7 @@ def _run_certbot(cert_id, cmd, timeout=600):
     try:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
     except FileNotFoundError:
-        msg = f"'{CERTBOT}' not found. Run VibeProxyUI from the Docker image or `pip install certbot`."
+        msg = f"'{CERTBOT}' not found. Run HAProxyUI from the Docker image or `pip install certbot`."
         _log(cert_id, msg)
         return False, msg
     timed_out = threading.Event()
@@ -289,8 +289,8 @@ def _deploy(cert, reload=True):
 
 
 def add_to_crt_lists(server, target, cert_dir):
-    """Add a certificate newly written into cert_dir to the crt-lists VibeProxyUI generated from that folder
-    (their `# vibeproxyui-folder:` lines), so HAProxy keeps loading it after a reload. Returns [(crt-list, line)]."""
+    """Add a certificate newly written into cert_dir to the crt-lists HAProxyUI generated from that folder
+    (their `# haproxyui-folder:` lines), so HAProxy keeps loading it after a reload. Returns [(crt-list, line)]."""
     d = posixpath.join(posixpath.dirname(server.get("config_path") or ""), "crt-lists")
     res = remote.run(server, f"ls {shlex.quote(d)} 2>/dev/null")
     added = []
@@ -299,15 +299,16 @@ def add_to_crt_lists(server, target, cert_dir):
             continue
         fp = posixpath.join(d, name)
         cur = remote.read_file(server, fp)
-        if not cur.ok or not cur.out.startswith("# vibeproxyui crt-list"):
+        if not cur.ok or not cur.out.startswith(("# haproxyui crt-list", "# vibeproxyui crt-list")):   # also pre-rename
             continue
         lines = cur.out.splitlines()
         if any(l.split()[:1] == [target] for l in lines):
             continue
         new = []
         for l in lines:
-            if l.startswith("# vibeproxyui-folder:"):
-                rest = l[len("# vibeproxyui-folder:"):].strip()
+            mark = next((m for m in ("# haproxyui-folder:", "# vibeproxyui-folder:") if l.startswith(m)), None)
+            if mark:
+                rest = l[len(mark):].strip()
                 folder, _, tail = rest.partition(" ")
                 if folder.rstrip("/") == cert_dir.rstrip("/"):
                     new.append(target + (" " + tail if tail else ""))
@@ -427,12 +428,12 @@ def ensure_default_cert(cert_dir):
     if any(f.endswith(".pem") for f in os.listdir(cert_dir)):
         return
     key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "vibeproxyui-default")])
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "haproxyui-default")])
     now = datetime.datetime.now(datetime.timezone.utc)
     c = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
          .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
          .not_valid_after(now + datetime.timedelta(days=3650))
-         .add_extension(x509.SubjectAlternativeName([x509.DNSName("vibeproxyui-default")]), critical=False)
+         .add_extension(x509.SubjectAlternativeName([x509.DNSName("haproxyui-default")]), critical=False)
          .sign(key, hashes.SHA256()))
     pem = c.public_bytes(serialization.Encoding.PEM) + key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
@@ -480,7 +481,7 @@ def scan_installed(server, crt_paths):
 
     crt_paths: the crt files / folders the config already uses. Returns (folders, certinfo):
     folders [{path, files: [{path, cn, san, not_after}]}] and certinfo {path as haproxy.cfg names it: info}.
-    A folder that isn't readable at the path haproxy.cfg uses but has the same name as VibeProxyUI's
+    A folder that isn't readable at the path haproxy.cfg uses but has the same name as HAProxyUI's
     certificate folder (the container and this app mount it at different paths) is read from there."""
     home = default_cert_dir(server).rstrip("/")
     folders = [home + "/"] + [p for p in crt_paths if p.endswith("/")]

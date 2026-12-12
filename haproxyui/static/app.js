@@ -1,5 +1,5 @@
 "use strict";
-// VibeProxyUI front end: plain JS, no build step, no external requests.
+// HAProxyUI front end: plain JS, no build step, no external requests.
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
@@ -143,7 +143,7 @@ function serverCard(o) {
 
 // -------------------------------------------------------------- servers ----
 async function pageServers(_, token) {
-  view.innerHTML = `<div class="page-head"><div><h1>Servers</h1><div class="muted">HAProxy instances managed by VibeProxyUI</div></div>
+  view.innerHTML = `<div class="page-head"><div><h1>Servers</h1><div class="muted">HAProxy instances managed by HAProxyUI</div></div>
     <button class="btn primary" id="add">+ Add server</button></div><div class="card table-wrap" id="list"></div>`;
   $("#add").onclick = () => serverForm();
   const servers = await api("/api/servers");
@@ -178,7 +178,7 @@ function serverForm(s) {
   <form id="srv-form" class="grid" style="gap:14px">
     <div class="form-grid">
       ${inp("name", "Name", { ph: "edge-lb-1" })}
-      ${inp("host", "Host", { ph: "local or 10.0.0.5", hint: "<b>local</b> = commands run inside the VibeProxyUI container/machine; anything else = SSH" })}
+      ${inp("host", "Host", { ph: "local or 10.0.0.5", hint: "<b>local</b> = commands run inside the HAProxyUI container/machine; anything else = SSH" })}
     </div>
     <fieldset><legend>How HAProxy runs</legend><div class="form-grid">
       ${inp("docker_container", "Docker container", { ph: "haproxy", hint: "Set this for the official haproxy image. Leave blank for systemd." })}
@@ -593,7 +593,7 @@ async function tabConfig(s) {
       <div id="steps"></div>
     </div>
     <div>
-      <div class="card"><h2>Recent changes</h2><div class="hint" style="margin-bottom:8px">Every change made from VibeProxyUI: what it did to haproxy.cfg and the commands it sent. Click one for details.</div>
+      <div class="card"><h2>Recent changes</h2><div class="hint" style="margin-bottom:8px">Every change made from HAProxyUI: what it did to haproxy.cfg and the commands it sent. Click one for details.</div>
         <div id="changes" class="change-list"></div></div>
       <div class="card" style="margin-top:14px"><h2>Backups</h2><div class="hint" style="margin-bottom:8px">Made on each save. Click one to load it into the editor.</div><div id="backups" class="mono"></div></div>
     </div></div>`;
@@ -752,7 +752,7 @@ async function pageCerts(_, token) {
             <button class="btn small" data-clog="${c.id}" ${c.has_log ? "" : "disabled"} title="certbot output of the ${c.running ? "current" : "last"} run">Log</button>
             <button class="btn small" data-cedit="${c.id}">Edit</button></td></tr>`;
       }).join("")}</tbody></table>` : `<div class="empty">No certificates yet.<br><br>HTTP-01 needs your domain's DNS pointing at this HAProxy on port 80, with
-        <span class="mono">/.well-known/acme-challenge/</span> forwarded to VibeProxyUI (the bundled haproxy.cfg does this).</div>`;
+        <span class="mono">/.well-known/acme-challenge/</span> forwarded to HAProxyUI (the bundled haproxy.cfg does this).</div>`;
     $$("[data-cedit]").forEach((b) => b.onclick = () => certForm(d.certificates.find((c) => c.id == b.dataset.cedit), d));
     const follow = (c) => watchCertLog(c, token, (r) => {
       toast(r.ok ? `${c.name}: certificate issued and installed` : `${c.name}: certbot failed, see the log`, r.ok ? "ok" : "err");
@@ -809,7 +809,7 @@ async function certForm(c, d) {
   f.challenge.onchange = () => $("#dns-wrap").classList.toggle("hidden", f.challenge.value !== "dns-cloudflare");
   $("#cancel").onclick = closeModal;
   if (!isNew) $("#del").onclick = async () => {
-    if (!confirm(`Delete certificate ${c.name} from VibeProxyUI?`)) return;
+    if (!confirm(`Delete certificate ${c.name} from HAProxyUI?`)) return;
     const rm = confirm(`Also delete ${c.name}.pem from HAProxy's cert folder?\n\nOnly do this if no HAProxy bind still needs it.`);
     await api(`/api/certificates/${c.id}?remove_file=${rm}`, { method: "DELETE" }); closeModal(); toast("Deleted"); route();
   };

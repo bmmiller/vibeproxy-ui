@@ -257,7 +257,7 @@ def _resolve(server, host):
 
 def _validate_and_stage(server, new_cfg):
     """Upload new config to a temp file and validate it. Returns tmp path or raises."""
-    tmp = f"{server['config_path']}.vibeproxyui.tmp"
+    tmp = f"{server['config_path']}.haproxyui.tmp"
     w = remote.write_file(server, tmp, new_cfg if new_cfg.endswith("\n") else new_cfg + "\n")
     if not w.ok:
         raise LiveError(f"upload failed: {w.err.strip()}")
